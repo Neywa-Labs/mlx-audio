@@ -203,6 +203,7 @@ class Model(nn.Module):
                     self.supported_languages.append(lang_id)
 
         self._icl_cache = {}
+        self._icl_const_embeds = None
 
     @property
     def sample_rate(self) -> int:
@@ -662,168 +663,173 @@ class Model(nn.Module):
 
         config = self.config.talker_config
 
-        ref_codes = None
-        ref_text_ids = None
         ref_audio_fingerprint = (ref_audio.size, float(ref_audio.sum()))
-        cache_key = (ref_text, ref_audio_fingerprint)
-        if cache_key in self._icl_cache:
-            ref_codes, ref_text_ids = self._icl_cache[cache_key]
+        cache_key = (ref_text, ref_audio_fingerprint, language.lower())
+        cached = self._icl_cache.get(cache_key)
 
-        # 1. Encode reference audio -> ref_codes [1, 16, ref_time]
-        audio_for_spk = ref_audio  # Save original shape for speaker embedding
-        if ref_codes is None:
-            if ref_audio.ndim == 1:
-                ref_audio = ref_audio[None, None, :]  # [1, 1, samples]
-            elif ref_audio.ndim == 2:
-                ref_audio = ref_audio[None, :]  # [1, 1, samples]
-            ref_codes = self.speech_tokenizer.encode(ref_audio)  # [1, 16, ref_time]
-            mx.eval(ref_codes)
+        # Shared per-model constants: TTS special embeds and the constant role
+        # embed (the template prefix is identical for every request).
+        const = self._icl_const_embeds
+        if const is None:
+            tts_tokens = mx.array(
+                [
+                    [
+                        self.config.tts_bos_token_id,
+                        self.config.tts_eos_token_id,
+                        self.config.tts_pad_token_id,
+                    ]
+                ]
+            )
+            tts_embeds = self.talker.text_projection(
+                self.talker.get_text_embeddings()(tts_tokens)
+            )
+            const = {
+                "tts_bos_embed": tts_embeds[:, 0:1, :],
+                "tts_eos_embed": tts_embeds[:, 1:2, :],
+                "tts_pad_embed": tts_embeds[:, 2:3, :],
+                "codec_pad_embed": self.talker.get_input_embeddings()(
+                    mx.array([[config.codec_pad_id]])
+                ),
+            }
+            mx.eval(*const.values())
+            self._icl_const_embeds = const
+        tts_bos_embed = const["tts_bos_embed"]
+        tts_eos_embed = const["tts_eos_embed"]
+        tts_pad_embed = const["tts_pad_embed"]
+        codec_pad_embed = const["codec_pad_embed"]
 
-        # 2. Tokenize ref_text and target_text separately
-        # ref_text format: <|im_start|>assistant\n{ref_text}<|im_end|>\n
-        if ref_text_ids is None:
-            ref_chat = f"<|im_start|>assistant\n{ref_text}<|im_end|>\n"
-            ref_ids = mx.array(self.tokenizer.encode(ref_chat))[None, :]
-            # Pure ref text tokens: skip first 3 (role) and last 2 (<|im_end|>\n)
-            ref_text_ids = ref_ids[:, 3:-2]
-
-        if cache_key not in self._icl_cache:
-            mx.eval(ref_text_ids)
-            self._icl_cache[cache_key] = (ref_codes, ref_text_ids)
-
-        # target_text format: <|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n
+        # Target tokenization (per request) + constant role embed
         target_chat = (
             f"<|im_start|>assistant\n{text}<|im_end|>\n<|im_start|>assistant\n"
         )
         target_ids = mx.array(self.tokenizer.encode(target_chat))[None, :]
-        # Pure target text tokens: skip first 3 (role) and last 5 (trailing template)
         text_ids = target_ids[:, 3:-5]
+        role_embed = const.get("role_embed")
+        if role_embed is None:
+            role_embed = self.talker.text_projection(
+                self.talker.get_text_embeddings()(target_ids[:, :3])
+            )
+            mx.eval(role_embed)
+            const["role_embed"] = role_embed
 
-        # 3. TTS special tokens
-        tts_tokens = mx.array(
-            [
-                [
-                    self.config.tts_bos_token_id,
-                    self.config.tts_eos_token_id,
-                    self.config.tts_pad_token_id,
+        if cached is None:
+            # MISS: run the full conditioning for this (voice, language) and
+            # cache every deterministic block so future requests only pay the
+            # tokenization + text projection and the final concatenation.
+            audio_for_spk = ref_audio
+            if ref_audio.ndim == 1:
+                ref_audio = ref_audio[None, None, :]
+            elif ref_audio.ndim == 2:
+                ref_audio = ref_audio[None, :]
+            ref_codes = self.speech_tokenizer.encode(ref_audio)  # [1, 16, ref_time]
+            mx.eval(ref_codes)
+
+            ref_chat = f"<|im_start|>assistant\n{ref_text}<|im_end|>\n"
+            ref_ids = mx.array(self.tokenizer.encode(ref_chat))[None, :]
+            ref_text_ids = ref_ids[:, 3:-2]
+            # Codec block: codec_bos + sum of codebook embeddings over ref codes
+            first_cb_codes = ref_codes[:, 0, :]
+            ref_codec_embed = self.talker.get_input_embeddings()(first_cb_codes)
+            for i in range(config.num_code_groups - 1):
+                cb_codes = ref_codes[:, i + 1, :]
+                ref_codec_embed = (
+                    ref_codec_embed
+                    + self.talker.code_predictor.codec_embedding[i](cb_codes)
+                )
+            codec_bos_embed = self.talker.get_input_embeddings()(
+                mx.array([[config.codec_bos_id]])
+            )
+            codec_embed_icl = mx.concatenate(
+                [codec_bos_embed, ref_codec_embed], axis=1
+            )  # [1, ref_time+1, hidden]
+            codec_with_text_pad = codec_embed_icl + mx.broadcast_to(
+                tts_pad_embed, (1, codec_embed_icl.shape[1], tts_pad_embed.shape[-1])
+            )
+
+            # Language ID
+            language_id = None
+            if language.lower() != "auto" and config.codec_language_id:
+                if language.lower() in config.codec_language_id:
+                    language_id = config.codec_language_id[language.lower()]
+
+            # Speaker embedding (x-vector) folded into the codec prefix
+            speaker_embed = None
+            if self.speaker_encoder is not None:
+                speaker_embed = self.extract_speaker_embedding(audio_for_spk)
+
+            if language_id is None:
+                codec_prefill = [
+                    config.codec_nothink_id,
+                    config.codec_think_bos_id,
+                    config.codec_think_eos_id,
                 ]
-            ]
-        )
-        tts_embeds = self.talker.text_projection(
-            self.talker.get_text_embeddings()(tts_tokens)
-        )
-        tts_bos_embed = tts_embeds[:, 0:1, :]
-        tts_eos_embed = tts_embeds[:, 1:2, :]
-        tts_pad_embed = tts_embeds[:, 2:3, :]
+            else:
+                codec_prefill = [
+                    config.codec_think_id,
+                    config.codec_think_bos_id,
+                    language_id,
+                    config.codec_think_eos_id,
+                ]
+            codec_prefix_embed = self.talker.get_input_embeddings()(
+                mx.array([codec_prefill])
+            )
+            codec_prefix_suffix = self.talker.get_input_embeddings()(
+                mx.array([[config.codec_pad_id, config.codec_bos_id]])
+            )
+            if speaker_embed is not None:
+                speaker_embed = speaker_embed.astype(codec_prefix_embed.dtype)
+                codec_prefix_embed = mx.concatenate(
+                    [
+                        codec_prefix_embed,
+                        speaker_embed.reshape(1, 1, -1),
+                        codec_prefix_suffix,
+                    ],
+                    axis=1,
+                )
+            else:
+                codec_prefix_embed = mx.concatenate(
+                    [codec_prefix_embed, codec_prefix_suffix], axis=1
+                )
+            pad_count = codec_prefix_embed.shape[1] - 2
+            pad_embeds = mx.broadcast_to(
+                tts_pad_embed, (1, pad_count, tts_pad_embed.shape[-1])
+            )
+            combined_prefix = mx.concatenate([pad_embeds, tts_bos_embed], axis=1)
+            combined_prefix = combined_prefix + codec_prefix_embed[:, :-1, :]
 
-        # 4. Build text_embed: text_projection(text_embeddings(ref_tokens + target_tokens)) + eos
+            mx.eval(ref_text_ids, codec_with_text_pad, combined_prefix)
+            if len(self._icl_cache) > 8:
+                self._icl_cache.clear()
+            self._icl_cache[cache_key] = (
+                ref_codes,
+                ref_text_ids,
+                codec_with_text_pad,
+                combined_prefix,
+            )
+            cached = self._icl_cache[cache_key]
+
+        ref_codes, ref_text_ids, codec_with_text_pad, combined_prefix = cached
+
+        # Text block: single projection over ref + target token ids, exactly
+        # as computed without the cache (bit-identical on a cache hit).
         combined_text_ids = mx.concatenate([ref_text_ids, text_ids], axis=1)
         text_embed = self.talker.text_projection(
             self.talker.get_text_embeddings()(combined_text_ids)
         )
         text_embed = mx.concatenate([text_embed, tts_eos_embed], axis=1)
         text_lens = text_embed.shape[1]
-
-        # 5. Build codec_embed: codec_bos + sum_of_all_codebook_embeddings(ref_codes)
-        # ref_codes shape: [1, 16, ref_time]
-        first_cb_codes = ref_codes[:, 0, :]  # [1, ref_time]
-        ref_codec_embed = self.talker.get_input_embeddings()(first_cb_codes)
-        for i in range(config.num_code_groups - 1):
-            cb_codes = ref_codes[:, i + 1, :]
-            ref_codec_embed = (
-                ref_codec_embed
-                + self.talker.code_predictor.codec_embedding[i](cb_codes)
-            )
-
-        # Prepend codec_bos
-        codec_bos_embed = self.talker.get_input_embeddings()(
-            mx.array([[config.codec_bos_id]])
-        )
-        codec_embed_icl = mx.concatenate(
-            [codec_bos_embed, ref_codec_embed], axis=1
-        )  # [1, ref_time+1, hidden]
-        codec_lens = codec_embed_icl.shape[1]
-
-        # Prefill text over codec PAD, then reference codes over text PAD.
-        codec_pad_embed = self.talker.get_input_embeddings()(
-            mx.array([[config.codec_pad_id]])
-        )
         text_with_codec_pad = text_embed + mx.broadcast_to(
             codec_pad_embed, (1, text_lens, codec_pad_embed.shape[-1])
-        )
-        codec_with_text_pad = codec_embed_icl + mx.broadcast_to(
-            tts_pad_embed, (1, codec_lens, tts_pad_embed.shape[-1])
         )
         icl_input_embed = mx.concatenate(
             [text_with_codec_pad, codec_with_text_pad], axis=1
         )
         trailing_text_hidden = tts_pad_embed
 
-        # 7. Language ID
-        language_id = None
-        if language.lower() != "auto" and config.codec_language_id:
-            if language.lower() in config.codec_language_id:
-                language_id = config.codec_language_id[language.lower()]
-
-        # 8. Speaker embedding (ICL still uses x-vector)
-        speaker_embed = None
-        if self.speaker_encoder is not None:
-            speaker_embed = self.extract_speaker_embedding(audio_for_spk)
-
-        # 9. Build codec prefix (think/nothink + speaker + pad + bos)
-        if language_id is None:
-            codec_prefill = [
-                config.codec_nothink_id,
-                config.codec_think_bos_id,
-                config.codec_think_eos_id,
-            ]
-        else:
-            codec_prefill = [
-                config.codec_think_id,
-                config.codec_think_bos_id,
-                language_id,
-                config.codec_think_eos_id,
-            ]
-
-        codec_prefix_embed = self.talker.get_input_embeddings()(
-            mx.array([codec_prefill])
-        )
-        codec_prefix_suffix = self.talker.get_input_embeddings()(
-            mx.array([[config.codec_pad_id, config.codec_bos_id]])
-        )
-
-        if speaker_embed is not None:
-            speaker_embed = speaker_embed.astype(codec_prefix_embed.dtype)
-            codec_prefix_embed = mx.concatenate(
-                [
-                    codec_prefix_embed,
-                    speaker_embed.reshape(1, 1, -1),
-                    codec_prefix_suffix,
-                ],
-                axis=1,
-            )
-        else:
-            codec_prefix_embed = mx.concatenate(
-                [codec_prefix_embed, codec_prefix_suffix], axis=1
-            )
-
-        # 10. Role embedding (first 3 tokens: <|im_start|>assistant\n)
-        role_embed = self.talker.text_projection(
-            self.talker.get_text_embeddings()(target_ids[:, :3])
-        )
-
-        # 11. Build pad/bos prefix (text side overlaid with codec prefix[:-1])
-        pad_count = codec_prefix_embed.shape[1] - 2
-        pad_embeds = mx.broadcast_to(
-            tts_pad_embed, (1, pad_count, tts_pad_embed.shape[-1])
-        )
-        combined_prefix = mx.concatenate([pad_embeds, tts_bos_embed], axis=1)
-        combined_prefix = combined_prefix + codec_prefix_embed[:, :-1, :]
-
-        # 12. Full input_embeds: role + codec_prefix + icl_embed
         input_embeds = mx.concatenate(
             [role_embed, combined_prefix, icl_input_embed], axis=1
         )
+        mx.eval(input_embeds)
 
         return input_embeds, trailing_text_hidden, tts_pad_embed, ref_codes
 
