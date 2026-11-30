@@ -1,16 +1,21 @@
+import json
+import tempfile
 import unittest
+from dataclasses import asdict
+from pathlib import Path
+from unittest.mock import patch
 
 import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_flatten
 
-from mlx_audio import utils
+from mlx_audio.stt import load
 from mlx_audio.stt.models.qwen3_asr.config import (
     AudioEncoderConfig,
     ModelConfig,
     TextConfig,
 )
-from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel
+from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Model, Qwen3ASRModel
 from mlx_audio.stt.models.qwen3_asr.qwen3_forced_aligner import (
     ForcedAlignerConfig,
     ForcedAlignerModel,
@@ -56,17 +61,19 @@ def _quantize(model, audio_tower=True):
     return dict(tree_flatten(model.parameters()))
 
 
-def _load(model, weights):
-    """The steps of mlx_audio.utils.base_load_model, with strict loading."""
-    weights = model.sanitize(weights)
-    utils.apply_quantization(
-        model,
-        {"quantization": {"group_size": GROUP, "bits": 8}},
-        weights,
-        model.model_quant_predicate,
-    )
-    model.load_weights(list(weights.items()), strict=True)
-    return model
+def _load(config, weights):
+    with tempfile.TemporaryDirectory() as tmp:
+        path = Path(tmp)
+        checkpoint_config = {
+            "model_type": "qwen3_asr",
+            "thinker_config": asdict(config),
+            "quantization": {"group_size": GROUP, "bits": 8},
+        }
+        (path / "config.json").write_text(json.dumps(checkpoint_config))
+        mx.save_safetensors(str(path / "model.safetensors"), weights)
+        # These weight-only fixtures omit the tokenizer and feature extractor.
+        with patch.object(Model, "post_load_hook", side_effect=lambda model, _: model):
+            return load(path, strict=True)
 
 
 class TestQwen3ASRQuantizedLoad(unittest.TestCase):
@@ -81,18 +88,29 @@ class TestQwen3ASRQuantizedLoad(unittest.TestCase):
         for name in ("weight", "scales", "biases"):
             weights[f"lm_head.{name}"] = weights[f"model.embed_tokens.{name}"]
 
-        model = _load(Qwen3ASRModel(config), dict(weights))
+        model = _load(config, weights)
 
         self.assertIsInstance(model.audio_tower.layers[0].fc1, nn.QuantizedLinear)
         self.assertIsInstance(model.model.layers[0].mlp.up_proj, nn.QuantizedLinear)
         self.assertIsNone(model.lm_head)
         self.assert_loaded(model, weights)
 
+    def test_asr_checkpoint_with_untied_quantized_head(self):
+        config = ModelConfig(audio_config=_audio_config(), text_config=_text_config())
+        config.text_config.tie_word_embeddings = False
+        config.text_config.vocab_size = 16_384
+        weights = _quantize(Qwen3ASRModel(config))
+
+        model = _load(config, weights)
+
+        self.assertIsInstance(model.lm_head, nn.QuantizedLinear)
+        self.assert_loaded(model, weights)
+
     def test_asr_checkpoint_with_float_audio_tower_still_loads_float(self):
         config = ModelConfig(audio_config=_audio_config(), text_config=_text_config())
         weights = _quantize(Qwen3ASRModel(config), audio_tower=False)
 
-        model = _load(Qwen3ASRModel(config), dict(weights))
+        model = _load(config, weights)
 
         self.assertIsInstance(model.audio_tower.layers[0].fc1, nn.Linear)
         self.assertNotIsInstance(model.audio_tower.layers[0].fc1, nn.QuantizedLinear)
@@ -105,7 +123,7 @@ class TestQwen3ASRQuantizedLoad(unittest.TestCase):
         )
         weights = _quantize(ForcedAlignerModel(config))
 
-        model = _load(ForcedAlignerModel(config), dict(weights))
+        model = _load(config, weights)
 
         self.assertIsInstance(model.audio_tower.layers[0].fc1, nn.QuantizedLinear)
         self.assertIsInstance(model.lm_head, nn.QuantizedLinear)
