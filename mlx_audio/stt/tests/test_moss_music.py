@@ -317,6 +317,7 @@ def test_parse_structured_segments_falls_back_to_audio_duration():
 
 def test_tiny_generate_runs():
     cfg = tiny_config()
+    cfg.eos_token_id = -1  # Keep EOS outside the vocabulary to exercise both steps.
     model = Model(cfg)
     model._processor = make_processor(cfg)
     out = model.generate(
