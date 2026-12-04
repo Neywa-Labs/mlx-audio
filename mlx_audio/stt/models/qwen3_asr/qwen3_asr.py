@@ -898,8 +898,7 @@ class Qwen3ASRModel(nn.Module):
             token_ids.update((151645, 151643))
         return token_ids
 
-    @staticmethod
-    def sanitize(weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
         """Sanitize weights from HuggingFace/PyTorch format to MLX format."""
         sanitized = {}
         is_formatted = not any(k.startswith("thinker.") for k in weights.keys())
@@ -908,7 +907,8 @@ class Qwen3ASRModel(nn.Module):
             if k.startswith("thinker."):
                 k = k[len("thinker.") :]
 
-            if k == "lm_head.weight":
+            # Tied checkpoints may include a redundant copy of the quantized head.
+            if k.startswith("lm_head.") and self.lm_head is None:
                 continue
 
             if (
@@ -926,6 +926,10 @@ class Qwen3ASRModel(nn.Module):
     def model_quant_predicate(self, p: str, m: nn.Module) -> bool:
         """Determine which layers to quantize."""
         return not p.startswith("audio_tower")
+
+    def model_load_quant_predicate(self, p: str, m: nn.Module) -> bool:
+        """Restore every layer the checkpoint stores quantized (its ``.scales``)."""
+        return True
 
     @classmethod
     def post_load_hook(
@@ -1802,7 +1806,6 @@ class Qwen3ASRModel(nn.Module):
 class Model:
 
     _FORCED_ALIGNER_TYPE = "qwen3_forced_aligner"
-    _FORCED_ALIGNER_MAX_CLASSES = 10000
 
     def __init__(self, config):
         from .qwen3_forced_aligner import ForcedAlignerConfig, ForcedAlignerModel
@@ -1831,22 +1834,6 @@ class Model:
 
     def eval(self):
         return self._model.eval()
-
-    @classmethod
-    def _is_forced_aligner_weights(cls, weights: Dict[str, mx.array]) -> bool:
-        """Check if weights are for ForcedAligner based on lm_head output size."""
-        for key, value in weights.items():
-            if "lm_head" in key and "weight" in key:
-                return value.shape[0] < cls._FORCED_ALIGNER_MAX_CLASSES
-        return False
-
-    @classmethod
-    def sanitize(cls, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
-        if cls._is_forced_aligner_weights(weights):
-            from .qwen3_forced_aligner import ForcedAlignerModel
-
-            return ForcedAlignerModel.sanitize(weights)
-        return Qwen3ASRModel.sanitize(weights)
 
     @classmethod
     def post_load_hook(cls, model: "Model", model_path: Path) -> "Model":

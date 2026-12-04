@@ -51,9 +51,8 @@ class Model:
     def load_weights(self, weights, strict: bool = False):
         return self._asr.load_weights(weights, strict=strict)
 
-    @staticmethod
-    def sanitize(weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
-        return Qwen3ASRModel.sanitize(weights)
+    def sanitize(self, weights: Dict[str, mx.array]) -> Dict[str, mx.array]:
+        return self._asr.sanitize(weights)
 
     def model_quant_predicate(self, path: str, module: nn.Module) -> bool:
         return self._asr.model_quant_predicate(path, module)
