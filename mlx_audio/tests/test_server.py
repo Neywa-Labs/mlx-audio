@@ -937,6 +937,39 @@ class _CountingStreamingModel:
         return self._session
 
 
+class _RecordingRealtimeSession:
+    input_sample_rate = 16000
+
+    def __init__(self):
+        self.feeds = []
+        self.close_calls = 0
+        self._emitted = False
+
+    def feed(self, samples):
+        self.feeds.append(np.array(samples, copy=True))
+
+    def close(self):
+        self.close_calls += 1
+
+    def step(self, max_decode_tokens=4):
+        if self.close_calls and not self._emitted:
+            self._emitted = True
+            return ["done"]
+        return []
+
+    @property
+    def done(self):
+        return bool(self.close_calls and self._emitted)
+
+
+class _RecordingRealtimeModel:
+    def __init__(self, session):
+        self._session = session
+
+    def create_streaming_session(self, *, temperature=0.0, **kwargs):
+        return self._session
+
+
 class _FakeVadModel:
     """Returns a scripted speech probability per consumed 512-sample frame."""
 
@@ -1018,6 +1051,67 @@ def test_realtime_ws_server_vad_auto_commits(client, mock_model_provider, monkey
         "input_audio_buffer.speech_stopped"
     )
     assert events[-1]["transcript"] == "bonjour"
+
+
+def test_realtime_ws_server_vad_feeds_final_chunk_before_commit(
+    client, mock_model_provider, monkeypatch
+):
+    """The append that triggers speech_stopped still contains the end of the
+    utterance. It must reach the transcription session before close(), even
+    when one large append carries the whole turn."""
+    import base64
+
+    from mlx_audio.realtime_vad import VAD_FRAME_SIZE
+
+    session = _RecordingRealtimeSession()
+    mock_model_provider.load_model = MagicMock(
+        return_value=_RecordingRealtimeModel(session)
+    )
+    probs = [0.9] * 4 + [0.0] * 60
+    monkeypatch.setattr(
+        "mlx_audio.server._load_realtime_vad_model",
+        lambda name: _FakeVadModel(probs),
+    )
+
+    frames = 40
+    pcm = np.arange(frames * VAD_FRAME_SIZE, dtype=np.int16).tobytes()
+    with client.websocket_connect("/v1/realtime?model=fake-stt") as ws:
+        assert ws.receive_json()["type"] == "session.created"
+        ws.send_json(
+            {
+                "type": "session.update",
+                "session": {
+                    "audio": {
+                        "input": {
+                            "format": {"type": "audio/pcm", "rate": 16000},
+                            "turn_detection": {
+                                "type": "server_vad",
+                                "silence_duration_ms": 160,
+                            },
+                        }
+                    }
+                },
+            }
+        )
+        assert ws.receive_json()["type"] == "session.updated"
+        ws.send_json(
+            {
+                "type": "input_audio_buffer.append",
+                "audio": base64.b64encode(pcm).decode(),
+            }
+        )
+        while True:
+            evt = ws.receive_json()
+            if evt["type"] == "conversation.item.input_audio_transcription.completed":
+                break
+
+    assert session.close_calls == 1
+    assert session.feeds, "server_vad closed the turn without feeding the final audio"
+    fed = np.concatenate(session.feeds)
+    expected = (
+        np.arange(frames * VAD_FRAME_SIZE, dtype=np.int16).astype(np.float32) / 32768.0
+    )
+    np.testing.assert_allclose(fed, expected, rtol=0, atol=1e-7)
 
 
 def test_realtime_ws_server_vad_idle_during_silence(

@@ -1989,6 +1989,16 @@ async def realtime_ws(websocket: WebSocket):
                     # transcription thread, or MLX streams collide.
                     turn_events = turn_detector.process(vad_samples)
 
+                fed_current_append = False
+
+                async def feed_current_append():
+                    nonlocal fed_current_append
+                    if fed_current_append:
+                        return
+                    async with REALTIME_INFERENCE_LOCK:
+                        session.feed(samples)
+                    fed_current_append = True
+
                 for turn_event in turn_events:
                     if turn_event.kind is TurnEventKind.SPEECH_STARTED:
                         # Deltas only flow once a turn opens, so the item is created
@@ -2031,15 +2041,16 @@ async def realtime_ws(websocket: WebSocket):
                                 "item_id": current_item_id,
                             }
                         )
+                        if feeding:
+                            await feed_current_append()
                         await finalize_turn()
                         turn_detector.reset_turn()
                         feeding = False
 
                 if feeding:
-                    async with REALTIME_INFERENCE_LOCK:
-                        session.feed(samples)
+                    await feed_current_append()
                     await drain_deltas(max_decode_tokens=8)
-                else:
+                elif not fed_current_append:
                     # Silence between turns: retain a rolling pre-roll of
                     # ``prefix_padding_ms`` (the OpenAI lead-in knob) so the next
                     # onset isn't clipped, and feed the model nothing at all.
