@@ -1480,3 +1480,35 @@ class TestQwen3TTSQuantizedCheckpointLoad(unittest.TestCase):
 
 if __name__ == "__main__":
     unittest.main()
+
+
+class TestQwen3TTSTokenizerError(unittest.TestCase):
+    def test_missing_tokenizer_reports_the_load_failure(self):
+        model = _make_dtype_test_model()
+        model.tokenizer = None
+        model._tokenizer_error = ImportError("librosa is not a real module")
+        with self.assertRaises(ValueError) as ctx:
+            model._prepare_generation_inputs("text")
+        self.assertIn("ImportError: librosa is not a real module", str(ctx.exception))
+        self.assertIs(ctx.exception.__cause__, model._tokenizer_error)
+
+    def test_missing_tokenizer_without_known_cause(self):
+        model = _make_dtype_test_model()
+        model.tokenizer = None
+        with self.assertRaises(ValueError) as ctx:
+            model._prepare_generation_inputs("text")
+        self.assertIn("Call post_load_hook first", str(ctx.exception))
+
+    def test_post_load_hook_records_tokenizer_failure(self):
+        import tempfile
+        from pathlib import Path
+
+        model = _make_dtype_test_model()
+        model.tokenizer = None
+        boom = OSError("tokenizer files not found")
+        with (
+            tempfile.TemporaryDirectory() as d,
+            patch("transformers.AutoTokenizer.from_pretrained", side_effect=boom),
+        ):
+            Model.post_load_hook(model, Path(d))
+        self.assertIs(model._tokenizer_error, boom)

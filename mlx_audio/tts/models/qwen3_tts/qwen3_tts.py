@@ -356,6 +356,17 @@ class Model(nn.Module):
 
         return speaker_embedding
 
+    def _require_tokenizer(self) -> None:
+        if getattr(self, "tokenizer", None) is not None:
+            return
+        err = getattr(self, "_tokenizer_error", None)
+        if err is None:
+            raise ValueError("Tokenizer not loaded. Call post_load_hook first.")
+        raise ValueError(
+            "Tokenizer not loaded: loading it in post_load_hook failed with "
+            f"{type(err).__name__}: {err}"
+        ) from err
+
     def _prepare_generation_inputs(
         self,
         text: str,
@@ -380,8 +391,7 @@ class Model(nn.Module):
             trailing_text_hidden: Remaining text embeddings
             tts_pad_embed: Padding embedding
         """
-        if self.tokenizer is None:
-            raise ValueError("Tokenizer not loaded. Call post_load_hook first.")
+        self._require_tokenizer()
 
         config = self.config.talker_config
 
@@ -663,8 +673,7 @@ class Model(nn.Module):
             tts_pad_embed: Padding embedding
             ref_codes: Reference codes [1, num_quantizers, ref_time]
         """
-        if self.tokenizer is None:
-            raise ValueError("Tokenizer not loaded. Call post_load_hook first.")
+        self._require_tokenizer()
 
         config = self.config.talker_config
 
@@ -2879,6 +2888,9 @@ class Model(nn.Module):
 
             model.tokenizer = AutoTokenizer.from_pretrained(str(model_path))
         except Exception as e:
+            # Keep the cause: generation fails later, and "Call post_load_hook first"
+            # alone hides why the tokenizer is missing.
+            model._tokenizer_error = e
             print(f"Warning: Could not load tokenizer: {e}")
 
         # Load speech tokenizer if available
