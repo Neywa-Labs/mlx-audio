@@ -145,6 +145,38 @@ def test_tts_speech(client, mock_model_provider):
         pytest.fail(f"Failed to read or validate MP3 content: {e}")
 
 
+def test_tts_speech_nonstream_bfloat16_audio(client, mock_model_provider):
+    """A model emitting MLX bfloat16 audio must survive the non-stream path.
+
+    np.concatenate cannot express bfloat16, so the endpoint casts chunks to
+    float32 before combining them (the same promotion write() performs).
+    """
+    sample_rate = 16000
+    t = np.arange(1600) / sample_rate
+    audio = mx.array(0.5 * np.sin(2 * np.pi * 440 * t), dtype=mx.bfloat16)
+
+    def generate(input_text: str, **kwargs):
+        yield MockAudioResult(audio, sample_rate)
+
+    mock_tts_model = MagicMock()
+    mock_tts_model.generate = MagicMock(side_effect=generate)
+    mock_model_provider.load_model = MagicMock(return_value=mock_tts_model)
+
+    response = client.post(
+        "/v1/audio/speech",
+        json={
+            "model": "test_tts_model",
+            "input": "Hello world",
+            "response_format": "wav",
+        },
+    )
+
+    assert response.status_code == 200
+    audio_data, rate = audio_read(io.BytesIO(response.content))
+    assert rate == sample_rate
+    assert np.abs(audio_data).max() > 0.1
+
+
 def test_tts_speech_releases_buffer_cache_after_request(
     client, mock_model_provider, monkeypatch
 ):
@@ -1504,6 +1536,27 @@ def _tts_inference_request(model, **fields):
     return request
 
 
+@pytest.mark.parametrize("preserve_path", [True, False])
+def test_serial_tts_reference_preprocessing(tmp_path, preserve_path):
+    from mlx_audio.server import TTSExecutionAdapter
+
+    path = str(tmp_path / "reference.wav")
+    audio_write(path, np.zeros(1600, dtype=np.int16), 16000)
+    model = SimpleNamespace(
+        generate=MagicMock(wraps=sync_mock_audio_stream_generator),
+        sample_rate=44100,
+        preserve_ref_audio_path=preserve_path,
+    )
+    request = _tts_inference_request(model, ref_audio=path, response_format="wav")
+    TTSExecutionAdapter().run_serial(request)
+    reference = model.generate.call_args.kwargs["ref_audio"]
+    if preserve_path:
+        assert reference == path
+    else:
+        assert isinstance(reference, mx.array)
+        assert reference.shape == (4410,)
+
+
 @pytest.mark.parametrize("stream", [False, True])
 def test_tts_speech_seed_repeats_audio(client, mock_model_provider, stream):
     def generate(input_text, **kwargs):
@@ -1739,6 +1792,29 @@ class _BatchTTSModel:
             result = MockAudioResult(np.zeros(160, dtype=np.float32), 16000)
             result.sequence_idx = idx
             yield result
+
+
+def test_tts_run_batch_joins_bfloat16_chunks():
+    from mlx_audio.server import TTSExecutionAdapter
+
+    def batch_generate(texts):
+        for level in (0.25, 0.5):
+            for idx in range(len(texts)):
+                audio = mx.full((8,), level if idx == 0 else -level, dtype=mx.bfloat16)
+                yield SimpleNamespace(audio=audio, sample_rate=16000, sequence_idx=idx)
+
+    model = SimpleNamespace(batch_generate=batch_generate)
+    requests = [_tts_inference_request(model, response_format="pcm") for _ in range(2)]
+    TTSExecutionAdapter().run_batch(requests)
+
+    for request, sign in zip(requests, (1, -1)):
+        chunk = request.result_queue.get_nowait()
+        assert chunk.kind == "data"
+        np.testing.assert_array_equal(
+            np.frombuffer(chunk.payload, dtype=np.int16),
+            sign * np.repeat([8191, 16383], 8),
+        )
+        assert request.result_queue.get_nowait().kind == "done"
 
 
 def test_tts_run_batch_uses_generate_config():

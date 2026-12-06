@@ -61,7 +61,7 @@ from mlx_audio.server_inference import (
 )
 from mlx_audio.stt.streaming import StreamingSession
 from mlx_audio.tts.continuous import TTSBatchItem, TTSBatchOptions
-from mlx_audio.utils import load_model, resample_audio
+from mlx_audio.utils import load_model, promote_bfloat16_audio, resample_audio
 
 
 def sanitize_for_json(obj: Any) -> Any:
@@ -711,14 +711,17 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
                     detail=f"Reference audio file not found: {ref_audio}",
                 )
 
-            from mlx_audio.tts.generate import load_audio
-
-            normalize = hasattr(model, "model_type") and model.model_type == "spark"
-            ref_audio = load_audio(
-                ref_audio,
-                sample_rate=model.sample_rate,
-                volume_normalize=normalize,
+            from mlx_audio.tts.generate import (
+                _model_preserves_ref_audio_paths,
+                load_audio,
             )
+
+            if not _model_preserves_ref_audio_paths(model):
+                ref_audio = load_audio(
+                    ref_audio,
+                    sample_rate=model.sample_rate,
+                    volume_normalize=getattr(model, "model_type", None) == "spark",
+                )
 
         audio_chunks = []
         sample_rate = None
@@ -763,7 +766,7 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
                             result.sample_rate,
                         )
                 else:
-                    audio_chunks.append(result.audio)
+                    audio_chunks.append(promote_bfloat16_audio(result.audio))
                     if sample_rate is None:
                         sample_rate = result.sample_rate
 
@@ -843,7 +846,9 @@ class TTSExecutionAdapter(BaseModelExecutionAdapter):
             request = requests[sequence_idx]
             if request.cancel_event.is_set():
                 continue
-            audio_chunks_by_sequence[sequence_idx].append(result.audio)
+            audio_chunks_by_sequence[sequence_idx].append(
+                promote_bfloat16_audio(result.audio)
+            )
             sample_rates[sequence_idx] = result.sample_rate
 
         for sequence_idx, request in enumerate(requests):

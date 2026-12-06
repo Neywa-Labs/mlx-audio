@@ -468,6 +468,53 @@ class TestKittenTTSModel(unittest.TestCase):
         self.assertIsInstance(model, nn.Module)
         self.assertEqual(model.config.n_token, config["n_token"])
 
+    def test_generate_splits_expanded_number_at_word_boundaries(self):
+        from mlx_audio.tts.models.kitten_tts import Model, ModelConfig
+
+        model = Model(ModelConfig.from_dict(self._config()))
+        model.voices["voice"] = np.zeros((1, 256), dtype=np.float32)
+        model._phonemizer = MagicMock()
+        model._phonemizer.phonemize.side_effect = lambda texts: texts
+
+        with patch.object(Model, "__call__", return_value=mx.ones(32)) as synthesize:
+            results = list(
+                model.generate(
+                    "1" + "0" * 99,
+                    voice="voice",
+                    crossfade_ms=0,
+                    fade_out_ms=0,
+                    tail_silence_ms=0,
+                )
+            )
+
+        chunks = [call.args[0].tolist()[0] for call in synthesize.call_args_list]
+        self.assertGreater(len(chunks), 1)
+        self.assertEqual([r.token_count for r in results], [len(c) for c in chunks])
+        for chunk in chunks:
+            self.assertLessEqual(len(chunk), model.context_length)
+            self.assertEqual((chunk[0], chunk[-1]), (0, 0))
+        # Putting one word separator back at each boundary restores every digit.
+        tokens = chunks[0][1:-1]
+        for chunk in chunks[1:]:
+            tokens.extend(model._text_cleaner(" ") + chunk[1:-1])
+        self.assertEqual(tokens, model._text_cleaner("one" + " zero" * 99))
+
+    def test_phoneme_chunks_keep_words_together_unless_one_exceeds_the_limit(self):
+        from mlx_audio.tts.models.kitten_tts.kitten_tts import TextCleaner
+
+        cleaner = TextCleaner()
+        # The tokenizer inserts a space before the syllabic mark within the word.
+        word = "bʌtn̩"
+        encoded = cleaner("bʌtn ̩")
+        self.assertEqual(
+            list(cleaner.token_chunks(f"a {word}", len(encoded))),
+            [cleaner("a"), encoded],
+        )
+        self.assertEqual(
+            list(cleaner.token_chunks("abcdefg", 3)),
+            [cleaner("abc"), cleaner("def"), cleaner("g")],
+        )
+
     def test_sanitize_alpha_names(self):
         from mlx_audio.tts.models.kitten_tts.kitten_tts import Model, ModelConfig
 
@@ -8821,7 +8868,21 @@ class TestMeloTTSText(unittest.TestCase):
         self.assertEqual(
             text_normalize("Meet at 3:30 pm today."), "meet at three thirty p m today."
         )
-        self.assertEqual(text_normalize("9:05 A.M."), "nine oh five a m.")
+        # The trailing dot of a dotted "p.m."/"a.m." abbreviation is part of the
+        # time, not a sentence boundary, so it must not leak into the spoken output.
+        self.assertEqual(text_normalize("9:05 a.m."), "nine oh five a m")
+        self.assertEqual(
+            text_normalize("The 9:05 a.m. train is late."),
+            "the nine oh five a m train is late.",
+        )
+        # A comma after the dotted form survives; only the meridiem dots are eaten.
+        self.assertEqual(
+            text_normalize("9:05 a.m., she said"), "nine oh five a m, she said"
+        )
+        # The dotless "pm"/"am" form must leave a following sentence period intact:
+        # nothing after the "m" is consumed, so the sentence boundary is preserved.
+        self.assertEqual(text_normalize("3:30 pm. Bye"), "three thirty p m. bye")
+        self.assertEqual(text_normalize("3:30 am. Next"), "three thirty a m. next")
         self.assertEqual(text_normalize("at 12:00am"), "at twelve a m")
         self.assertEqual(text_normalize("15:45"), "fifteen forty five")
         self.assertEqual(text_normalize("at 7:00"), "at seven")
@@ -9707,6 +9768,47 @@ class TestMossTTSNanoText(unittest.TestCase):
 
         self.assertGreaterEqual(len(chunks), 2)
         self.assertTrue(all(chunk.strip() for chunk in chunks))
+
+    def test_token_budget_fallback_keeps_numbers_whole(self):
+        from mlx_audio.tts.models.moss_tts_nano.text import (
+            split_text_into_best_sentences,
+        )
+
+        tokenizer = MossFakeTokenizer()
+        for number in ("3.14", "1,000", "9:30"):
+            with self.subTest(number=number):
+                # The 11-character prefix ends at the separator inside the number.
+                chunks = split_text_into_best_sentences(
+                    tokenizer, f"It costs {number} now.", max_tokens=11
+                )
+                self.assertEqual(chunks, ["It costs", f"{number} now."])
+
+    def test_split_text_keeps_numbers_whole(self):
+        from mlx_audio.tts.models.moss_tts_nano.text import (
+            CLAUSE_SPLIT_PUNCTUATION,
+            SENTENCE_END_PUNCTUATION,
+            split_text_by_punctuation,
+        )
+
+        self.assertEqual(
+            split_text_by_punctuation(
+                "It costs 3.14 dollars. Version 2.0 shipped.",
+                SENTENCE_END_PUNCTUATION,
+            ),
+            ["It costs 3.14 dollars.", "Version 2.0 shipped."],
+        )
+        self.assertEqual(
+            split_text_by_punctuation(
+                "We sold 1,000 units at 10:30, then left", CLAUSE_SPLIT_PUNCTUATION
+            ),
+            ["We sold 1,000 units at 10:30,", "then left"],
+        )
+        self.assertEqual(
+            split_text_by_punctuation(
+                "I scored 3. 14 is next.", SENTENCE_END_PUNCTUATION
+            ),
+            ["I scored 3.", "14 is next."],
+        )
 
 
 class TestMossTTSNanoSampling(unittest.TestCase):

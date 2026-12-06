@@ -10,7 +10,10 @@ import mlx.nn as nn
 import numpy as np
 from mlx.utils import tree_flatten
 
+from mlx_audio.audio_io import write as audio_write
+from mlx_audio.dsp import compute_fbank_kaldi
 from mlx_audio.stt.tests.test_ming_v3_asr import tiny_text_config
+from mlx_audio.tts.generate import generate_audio
 from mlx_audio.tts.models.bailingmm.bailingmm import AudioVAE as SharedAudioVAE
 from mlx_audio.tts.models.bailingmm.bailingmm import Decoder, DiT
 from mlx_audio.tts.models.lingv3_tts import Model
@@ -23,6 +26,8 @@ from mlx_audio.tts.models.lingv3_tts.prompt import (
     podcast_transcript,
     validate_podcast,
 )
+from mlx_audio.tts.models.lingv3_tts.speaker import SpeakerEncoder
+from mlx_audio.utils import resample_audio
 
 TOKENS = dict(
     audio_start_token_id=21,
@@ -150,7 +155,7 @@ class TestMingTinySampling(unittest.TestCase):
     def test_cfg_zero_one_and_two_follow_reference_euler(self):
         flow = FlowLoss(2, 4, dict(hidden_size=8, depth=1, num_heads=2))
         flow.cfm.model = ConstantDiT()
-        for cfg, delta in ((0, 0), (1, 1), (2, 3)):
+        for cfg, delta in ((0, 0), (1, 1), (2, 2)):
             mx.random.seed(42)
             initial = mx.random.normal((1, 2, 1)).transpose(0, 2, 1)
             mx.random.seed(42)
@@ -168,15 +173,145 @@ class TestMingTinySampling(unittest.TestCase):
             )
             self.assertEqual(actual.dtype, mx.float32)
 
+    def test_cfg_formula_matches_upstream_with_nonzero_unconditional(self):
+        class OffsetDiT(ConstantDiT):
+            def __call__(self, x, t, c, latent_history):
+                # cond (c=1) -> 3, uncond (c=0) -> 1
+                return mx.broadcast_to(
+                    1.0 + 2.0 * c.mean(axis=-1, keepdims=True), x.shape
+                )
+
+        flow = FlowLoss(2, 4, dict(hidden_size=8, depth=1, num_heads=2))
+        flow.cfm.model = OffsetDiT()
+        # uncond + cfg * (cond - uncond) = 1 + 2 * (3 - 1) = 5
+        mx.random.seed(42)
+        initial = mx.random.normal((1, 2, 1)).transpose(0, 2, 1)
+        mx.random.seed(42)
+        actual = flow.sample(
+            mx.ones((1, 1, 4)),
+            mx.zeros((1, 1, 2)),
+            cfg=2.0,
+            steps=1,
+            sigma=0.0,
+            temperature=0.0,
+        )
+        np.testing.assert_allclose(np.array(actual), np.array(initial + 5.0), atol=1e-6)
+
+    def test_quantized_flow_x_embedder_keeps_floating_point_activations(self):
+        seen_dtypes = []
+
+        class RecordingDiT(nn.Module):
+            forward_with_cfg = DiT.forward_with_cfg
+
+            def __init__(self):
+                super().__init__()
+                linear = nn.Linear(32, 32)
+                linear.weight = linear.weight.astype(mx.bfloat16)
+                self.x_embedder = nn.QuantizedLinear.from_linear(
+                    linear, group_size=32, bits=8
+                )
+
+            def __call__(self, x, t, c, latent_history):
+                seen_dtypes.append((x.dtype, c.dtype, latent_history.dtype))
+                return mx.zeros_like(x)
+
+        flow = FlowLoss(32, 4, dict(hidden_size=32, depth=1, num_heads=2))
+        flow.cfm.model = RecordingDiT()
+        self.assertEqual(flow.cfm.model.x_embedder.weight.dtype, mx.uint32)
+        self.assertEqual(flow.cfm.model.x_embedder.scales.dtype, mx.bfloat16)
+        actual = flow.sample(
+            mx.ones((1, 1, 4)),
+            mx.zeros((1, 1, 32)),
+            cfg=1.0,
+            steps=1,
+            sigma=0.0,
+            temperature=0.0,
+        )
+        self.assertEqual(seen_dtypes, [(mx.bfloat16, mx.bfloat16, mx.bfloat16)])
+        self.assertEqual(actual.dtype, mx.float32)
+
+    def test_flow_sample_with_non_affine_quantized_x_embedder(self):
+        flow = FlowLoss(64, 64, dict(hidden_size=64, depth=1, num_heads=2))
+        flow.set_dtype(mx.bfloat16)
+        linear = flow.cfm.model.x_embedder
+        hidden = mx.ones((1, 1, 64), dtype=mx.bfloat16)
+        history = mx.zeros_like(hidden)
+
+        for mode in ("mxfp4", "mxfp8", "nvfp4"):
+            with self.subTest(mode=mode):
+                embedder = nn.QuantizedLinear.from_linear(linear, mode=mode)
+                self.assertEqual(embedder.scales.dtype, mx.uint8)
+                flow.cfm.model.x_embedder = embedder
+                sample = flow.sample(hidden, history, steps=1)
+                self.assertEqual(sample.dtype, mx.float32)
+                self.assertTrue(mx.all(mx.isfinite(sample)).item())
+
     def test_bfloat16_vae_upsampling_matches_half_pixel_interpolation(self):
         decoder = SimpleNamespace(patch_size=3)
         x = mx.array([[[1, 3, 9]]], dtype=mx.bfloat16)
         actual = Decoder._linear_upsample_1d(decoder, x)
+        self.assertEqual(actual.dtype, mx.bfloat16)
         position = (np.arange(9) + 0.5) / 3 - 0.5
         expected = np.interp(position, np.arange(3), [1, 3, 9])[None, None]
-        np.testing.assert_allclose(np.array(actual), expected, atol=1e-6)
+        expected_bf16 = np.array(
+            mx.array(expected, dtype=mx.bfloat16).astype(mx.float32)
+        )
+        np.testing.assert_allclose(
+            np.array(actual.astype(mx.float32)), expected_bf16, atol=1e-6
+        )
         singleton = Decoder._linear_upsample_1d(decoder, x[..., :1])
-        np.testing.assert_array_equal(np.array(singleton), [[[1, 1, 1]]])
+        self.assertEqual(singleton.dtype, mx.bfloat16)
+        np.testing.assert_array_equal(
+            np.array(singleton.astype(mx.float32)), [[[1, 1, 1]]]
+        )
+
+        x_f32 = mx.array([[[1, 3, 9]]], dtype=mx.float32)
+        actual_f32 = Decoder._linear_upsample_1d(decoder, x_f32)
+        self.assertEqual(actual_f32.dtype, mx.float32)
+        np.testing.assert_allclose(np.array(actual_f32), expected, atol=1e-6)
+
+    def test_vae_decoder_preserves_bfloat16_activations_after_upsampling(self):
+        seen_dtypes = []
+        backbone = dict(
+            model_type="qwen2",
+            rms_norm_eps=1e-6,
+            hidden_size=8,
+            intermediate_size=16,
+            num_hidden_layers=1,
+            num_attention_heads=2,
+            num_key_value_heads=2,
+            vocab_size=32,
+        )
+        decoder = Decoder(
+            decoder_args=backbone, output_dim=4, latent_dim=2, patch_size=2
+        )
+        decoder.set_dtype(mx.bfloat16)
+        orig_decoder = decoder.decoder
+
+        def record_decoder(dummy, cache=None, input_embeddings=None):
+            seen_dtypes.append(input_embeddings.dtype)
+            return orig_decoder(dummy, cache=cache, input_embeddings=input_embeddings)
+
+        record_decoder.layers = orig_decoder.layers
+        decoder.decoder = record_decoder
+        latents = mx.ones((1, 2, 2), dtype=mx.bfloat16)
+        waveform, _, _ = decoder.low_level_reconstruct(latents, use_cache=False)
+        self.assertEqual(seen_dtypes, [mx.bfloat16])
+        self.assertEqual(waveform.dtype, mx.float32)
+
+        seen_dtypes.clear()
+        _, state, kv = decoder.low_level_reconstruct(
+            latents[:, :1, :], use_cache=True, last_chunk=False
+        )
+        waveform_stream, _, _ = decoder.low_level_reconstruct(
+            latents[:, 1:, :],
+            past_key_values=kv,
+            use_cache=True,
+            stream_state=state,
+            last_chunk=True,
+        )
+        self.assertEqual(seen_dtypes, [mx.bfloat16])
+        self.assertEqual(waveform_stream.dtype, mx.float32)
 
     def test_freeform_uses_supplied_embedding_and_rejects_extra_speakers(self):
         model = Model.__new__(Model)
@@ -284,7 +419,7 @@ class TestMingTinySeed(unittest.TestCase):
         return model
 
     class Encoder:
-        def __init__(self, path):
+        def __init__(self, path, resampling_method="default"):
             # MLX initializers advance the actual global stream, just as CAMPPlus
             # does before its parameters are replaced by checkpoint weights.
             self.layer = nn.Linear(2, 2)
@@ -311,6 +446,30 @@ class TestMingTinySeed(unittest.TestCase):
         for output, reference in zip(outputs[1:], model.audio.references[1:]):
             np.testing.assert_array_equal(outputs[0], output)
             np.testing.assert_array_equal(model.audio.references[0], reference)
+
+    def test_cli_transcribes_and_passes_original_reference_for_cloning(self):
+        model = self.make_model()
+        model.audio.sample_rate = 44100
+        model._speaker_encoder = MagicMock(return_value=mx.zeros((1, 192)))
+        stt = MagicMock()
+        stt.generate.return_value = SimpleNamespace(text="Hello")
+        with tempfile.TemporaryDirectory() as directory:
+            path = str(Path(directory) / "reference.wav")
+            audio_write(path, np.zeros(1600, dtype=np.int16), 16000)
+            self.assertTrue(
+                generate_audio(
+                    "Hi",
+                    model=model,
+                    ref_audio=path,
+                    stt_model=stt,
+                    ddpm_steps=1,
+                    output_path=directory,
+                    verbose=False,
+                )
+            )
+        stt.generate.assert_called_once_with(path)
+        model._speaker_encoder.assert_called_once_with(path, 44100)
+        self.assertEqual(len(model.audio.references), 1)
 
     def test_supplied_embedding_preserves_seeded_reference_and_flow_draws(self):
         model = self.make_model()
@@ -480,6 +639,128 @@ class TestMingTinyPosterior(unittest.TestCase):
         np.testing.assert_allclose(
             np.array(latent), np.array(expected), rtol=1e-6, atol=1e-6
         )
+
+
+def _broadband_pcm16(length):
+    n = np.arange(length, dtype=np.int64)
+    return (((20077 * n + 12345) % 65536 - 32768) // 2).astype(np.int16)
+
+
+# torchaudio.functional.resample default (sinc_interp_hann) slices of
+# _broadband_pcm16 normalized by 32768, generated with torchaudio 2.11.1.
+_TORCHAUDIO = {
+    (44100, 16000): {
+        0: [-0.082759038, -0.017633196, -0.1743595, 0.0754463]
+        + [0.076977268, -0.024094885, -0.092664286, -0.15198404],
+        8000: [0.027641429, 0.0053638467, -0.13656107, 0.10541631]
+        + [0.11163074, 0.0088024847, -0.059261736, -0.12216668],
+        15992: [0.014496404, -0.066874608, -0.10464117, 0.15661669]
+        + [0.032460749, 0.0040130122, -0.14639047, -0.0226514],
+    },
+    (24000, 44100): {
+        0: [-0.3124536, -0.26289582, 0.057013802, 0.33267578]
+        + [0.21019574, -0.2145849, -0.45767376, -0.23625268],
+        22050: [-0.10241915, 0.24699874, 0.1503104, -0.2861428]
+        + [-0.50669473, -0.32454976, -0.09407796, 0.056055073],
+        44092: [-0.29820392, -0.054025523, 0.094888031, 0.33238149]
+        + [0.51411211, 0.26781473, -0.15338641, -0.21401054],
+    },
+}
+
+
+class TestMingTinyReferenceResampling(unittest.TestCase):
+    """Clone references resample like torchaudio's default, not kaiser_best."""
+
+    @staticmethod
+    def _tone(sample_rate):
+        t = np.arange(sample_rate, dtype=np.float32) / sample_rate
+        return 0.5 * np.sin(2 * np.pi * 440 * t) + 0.1 * np.sin(2 * np.pi * 7000 * t)
+
+    def test_reference_waveform_file_resamples_like_torchaudio(self):
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.wav"
+            audio_write(path, _broadband_pcm16(24000), 24000)
+            stub = SimpleNamespace(sample_rate=44100)
+            waveform = np.array(Model._reference_waveform(stub, path))
+        self.assertEqual(waveform.shape, (44100,))
+        for start, values in _TORCHAUDIO[24000, 44100].items():
+            np.testing.assert_allclose(waveform[start : start + 8], values, atol=1e-5)
+
+    def test_speaker_encoder_resamples_both_input_kinds_like_torchaudio(self):
+        encoder = object.__new__(SpeakerEncoder)
+        encoder.resampling_method = "sinc_interp_hann"
+        encoder.model = lambda features: mx.zeros((1, 192))
+        recorded = []
+
+        def recording_fbank(waveform, *args, **kwargs):
+            recorded.append(np.array(waveform))
+            return compute_fbank_kaldi(waveform, *args, **kwargs)
+
+        with tempfile.TemporaryDirectory() as directory:
+            path = Path(directory) / "reference.wav"
+            samples = _broadband_pcm16(44100)
+            audio_write(path, samples, 44100)
+            with patch(
+                "mlx_audio.tts.models.lingv3_tts.speaker.compute_fbank_kaldi",
+                new=recording_fbank,
+            ):
+                encoder(path)
+                encoder(samples.astype(np.float32) / 32768, 44100)
+        self.assertEqual(len(recorded), 2)
+        for waveform in recorded:
+            self.assertEqual(waveform.shape, (16000,))
+            for start, values in _TORCHAUDIO[44100, 16000].items():
+                np.testing.assert_allclose(
+                    waveform[start : start + 8], values, atol=1e-5
+                )
+
+    def test_default_encoder_resamples_array_references_with_kaiser_best(self):
+        """Ming v3 Audio shares this encoder and keeps the default resampler."""
+        encoder = object.__new__(SpeakerEncoder)
+        encoder.resampling_method = "default"
+        encoder.model = lambda features: mx.zeros((1, 192))
+        recorded = []
+
+        def recording_fbank(waveform, *args, **kwargs):
+            recorded.append(np.array(waveform))
+            return compute_fbank_kaldi(waveform, *args, **kwargs)
+
+        with patch(
+            "mlx_audio.tts.models.lingv3_tts.speaker.compute_fbank_kaldi",
+            new=recording_fbank,
+        ):
+            encoder(self._tone(44100), 44100)
+        self.assertEqual(len(recorded), 1)
+        expected = resample_audio(self._tone(44100), 44100, 16000)
+        np.testing.assert_allclose(recorded[0], expected, atol=1e-6)
+
+    def test_speaker_embeddings_wires_sinc_resampling_into_the_encoder(self):
+        """Only Ming Tiny's own call site opts into torchaudio-like resampling."""
+
+        class SpkHead:
+            weight = SimpleNamespace(dtype=mx.float32)
+
+            def __call__(self, embedding):
+                return embedding
+
+        stub = SimpleNamespace(
+            _speaker_encoder=None,
+            config=SimpleNamespace(model_path="/tmp/x"),
+            sample_rate=44100,
+            spk_head=SpkHead(),
+        )
+        with patch(
+            "mlx_audio.tts.models.lingv3_tts.lingv3_tts.SpeakerEncoder"
+        ) as encoder_cls:
+            encoder_cls.return_value.return_value = mx.zeros((1, 192))
+            embedding = Model._speaker_embeddings(
+                stub, [np.zeros(44100, np.float32)], None
+            )
+        encoder_cls.assert_called_once()
+        self.assertEqual(
+            encoder_cls.call_args.kwargs["resampling_method"], "sinc_interp_hann"
+        )
+        self.assertEqual(embedding.shape, (1, 192))
 
 
 if __name__ == "__main__":
