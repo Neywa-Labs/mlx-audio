@@ -703,6 +703,13 @@ class Model(nn.Module):
         duration_ms = int((audio_duration_seconds % 1) * 1000)
         duration_str = f"{int(audio_duration_seconds // 3600):02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
 
+        # Free the generation state and the MLX buffer cache before returning
+        # the audio. Library callers that keep the model loaded otherwise
+        # keep a few GB of cache per call.
+        mx.eval(audio)
+        del lm_cache, res_cache, pred_feat_seq, all_feats, all_feats_flat
+        mx.clear_cache()
+
         yield GenerationResult(
             audio=audio,
             samples=samples,
