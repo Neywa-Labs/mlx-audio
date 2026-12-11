@@ -1424,35 +1424,44 @@ class Model(nn.Module):
                 code_tokens = [next_token]
                 code_hidden = hidden[:, -1:, :]
 
-                # Reset code cache (reuse allocation instead of make_cache/del)
-                for c in code_cache:
-                    c.keys = None
-                    c.values = None
-                    c.offset = 0
-
-                for code_idx in range(config.num_code_groups - 1):
-                    if code_idx == 0:
-                        code_0_embed = self.talker.get_input_embeddings()(next_token)
-                        code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
-                    else:
-                        code_embed = self.talker.code_predictor.codec_embedding[
-                            code_idx - 1
-                        ](code_tokens[-1])
-                        code_input = code_embed
-
-                    code_logits, code_cache, _ = self.talker.code_predictor(
-                        code_input,
-                        cache=code_cache,
-                        generation_step=code_idx,
+                frame_predictor = getattr(self, "greedy_frame_predictor", None)
+                if temperature <= 0 and frame_predictor is not None:
+                    code_0_embed = self.talker.get_input_embeddings()(next_token)
+                    prefix = mx.concatenate([code_hidden, code_0_embed], axis=1)
+                    codes = frame_predictor(prefix)
+                    code_tokens.extend(
+                        mx.split(codes, config.num_code_groups - 1, axis=1)
                     )
+                else:
+                    # Reset code cache (reuse allocation instead of make_cache/del)
+                    for c in code_cache:
+                        c.keys = None
+                        c.values = None
+                        c.offset = 0
 
-                    next_code = self._sample_token(
-                        code_logits,
-                        temperature=temperature,
-                        top_k=top_k,
-                        top_p=top_p,
-                    )
-                    code_tokens.append(next_code)
+                    for code_idx in range(config.num_code_groups - 1):
+                        if code_idx == 0:
+                            code_0_embed = self.talker.get_input_embeddings()(next_token)
+                            code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
+                        else:
+                            code_embed = self.talker.code_predictor.codec_embedding[
+                                code_idx - 1
+                            ](code_tokens[-1])
+                            code_input = code_embed
+
+                        code_logits, code_cache, _ = self.talker.code_predictor(
+                            code_input,
+                            cache=code_cache,
+                            generation_step=code_idx,
+                        )
+
+                        next_code = self._sample_token(
+                            code_logits,
+                            temperature=temperature,
+                            top_k=top_k,
+                            top_p=top_p,
+                        )
+                        code_tokens.append(next_code)
 
                 # Stack all codebook tokens
                 all_codes = mx.concatenate(code_tokens, axis=1)
@@ -2384,35 +2393,42 @@ class Model(nn.Module):
             code_tokens = [next_token]
             code_hidden = hidden[:, -1:, :]
 
-            # Reset code cache (reuse allocation instead of make_cache/del)
-            for c in code_cache:
-                c.keys = None
-                c.values = None
-                c.offset = 0
+            frame_predictor = getattr(self, "greedy_frame_predictor", None)
+            if temperature <= 0 and frame_predictor is not None:
+                code_0_embed = self.talker.get_input_embeddings()(next_token)
+                prefix = mx.concatenate([code_hidden, code_0_embed], axis=1)
+                codes = frame_predictor(prefix)
+                code_tokens.extend(mx.split(codes, config.num_code_groups - 1, axis=1))
+            else:
+                # Reset code cache (reuse allocation instead of make_cache/del)
+                for c in code_cache:
+                    c.keys = None
+                    c.values = None
+                    c.offset = 0
 
-            for code_idx in range(config.num_code_groups - 1):
-                if code_idx == 0:
-                    code_0_embed = self.talker.get_input_embeddings()(next_token)
-                    code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
-                else:
-                    code_embed = self.talker.code_predictor.codec_embedding[
-                        code_idx - 1
-                    ](code_tokens[-1])
-                    code_input = code_embed
+                for code_idx in range(config.num_code_groups - 1):
+                    if code_idx == 0:
+                        code_0_embed = self.talker.get_input_embeddings()(next_token)
+                        code_input = mx.concatenate([code_hidden, code_0_embed], axis=1)
+                    else:
+                        code_embed = self.talker.code_predictor.codec_embedding[
+                            code_idx - 1
+                        ](code_tokens[-1])
+                        code_input = code_embed
 
-                code_logits, code_cache, _ = self.talker.code_predictor(
-                    code_input,
-                    cache=code_cache,
-                    generation_step=code_idx,
-                )
+                    code_logits, code_cache, _ = self.talker.code_predictor(
+                        code_input,
+                        cache=code_cache,
+                        generation_step=code_idx,
+                    )
 
-                next_code = self._sample_token(
-                    code_logits,
-                    temperature=temperature,
-                    top_k=top_k,
-                    top_p=top_p,
-                )
-                code_tokens.append(next_code)
+                    next_code = self._sample_token(
+                        code_logits,
+                        temperature=temperature,
+                        top_k=top_k,
+                        top_p=top_p,
+                    )
+                    code_tokens.append(next_code)
 
             # Stack all codebook tokens
             all_codes = mx.concatenate(code_tokens, axis=1)
