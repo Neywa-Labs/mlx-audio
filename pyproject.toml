@@ -169,6 +169,7 @@ mlx_audio = [
     "ui/app/**/*",
     "ui/components/**/*",
 ]
+"mlx_audio.vad.models.fireredvad" = ["README.md", "LICENSE"]
 "mlx_audio.sts.models.nemotron_reuse" = ["README.md"]
 "mlx_audio.v2a.models.hunyuanvideo_foley" = ["README.md"]
 
