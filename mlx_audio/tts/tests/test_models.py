@@ -2746,6 +2746,35 @@ class TestSoprano(unittest.TestCase):
         self.assertEqual(len(audio.shape), 2)
         self.assertEqual(audio.shape[0], 1)
 
+    def test_istft_head_matches_reference_istft(self):
+        """The reference head zeroes the DC and Nyquist bins, then calls
+        torch.istft(center=True) with torch.hann_window (periodic), which
+        divides the overlap-add by the summed squared window."""
+        from mlx_audio.tts.models.soprano.decoder import ISTFTHead
+
+        n_fft, hop, frames = 16, 4, 8
+        mx.random.seed(0)
+        head = ISTFTHead(dim=8, n_fft=n_fft, hop_length=hop)
+        x = mx.random.normal((1, frames, 8))
+        audio = np.array(head(x))[0]
+
+        out = np.array(head.out(x), dtype=np.float64)[0].T
+        mag = np.minimum(np.exp(out[: n_fft // 2 + 1]), 1e2)
+        spec = mag * np.exp(1j * out[n_fft // 2 + 1 :])
+        spec[0] = 0
+        spec[-1] = 0
+        window = 0.5 - 0.5 * np.cos(2 * np.pi * np.arange(n_fft) / n_fft)
+        length = n_fft + hop * (frames - 1)
+        signal = np.zeros(length)
+        envelope = np.zeros(length)
+        for i, frame in enumerate(np.fft.irfft(spec, n=n_fft, axis=0).T):
+            signal[i * hop : i * hop + n_fft] += frame * window
+            envelope[i * hop : i * hop + n_fft] += window**2
+        trim = slice(n_fft // 2, length - n_fft // 2)
+        expected = signal[trim] / envelope[trim]
+
+        np.testing.assert_allclose(audio, expected, rtol=1e-4, atol=1e-4)
+
 
 class TestQwen3TTSModel(unittest.TestCase):
     """Tests for Qwen3-TTS model."""
