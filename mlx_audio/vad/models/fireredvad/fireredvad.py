@@ -5,13 +5,15 @@
 # Licensed under Apache-2.0; see LICENSE in this directory.
 
 import json
+from collections.abc import Iterable, Sequence
 from dataclasses import dataclass, field
 from pathlib import Path
-from typing import Optional
+from typing import NotRequired, Optional, SupportsFloat, TypedDict, List
 
 import mlx.core as mx
 import mlx.nn as nn
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from .config import ModelConfig
 from .encoder import DFSMN
@@ -19,20 +21,33 @@ from .frontend import Frontend, to_pcm
 from .postprocess import StreamVadFrameResult, StreamVadPostprocessor
 
 
+class SpeechTimestamp(TypedDict):
+    start: int | float
+    end: int | float
+
+
+class DetectionSummary(TypedDict):
+    duration: float
+    timestamps: List[tuple[float, float]]
+    wav_path: NotRequired[str]
+
+
 @dataclass
 class StreamingState:
     """Mutable state for one 16 kHz mono stream; do not share between streams."""
 
     postprocessor: StreamVadPostprocessor
-    pending: np.ndarray = field(default_factory=lambda: np.empty(0, np.float32))
-    caches: Optional[list] = None
+    pending: NDArray[np.float32] = field(
+        default_factory=lambda: np.empty(0, np.float32)
+    )
+    caches: Optional[List[mx.array]] = None
     finalized: bool = False
     last_result: Optional[StreamVadFrameResult] = None
 
 
 @dataclass
 class VADOutput:
-    timestamps: list[dict]
+    timestamps: List[SpeechTimestamp]
     probabilities: mx.array
     sample_rate: int
 
@@ -46,9 +61,13 @@ class Model(nn.Module):
         self.dfsmn = DFSMN(config)
         self.out = nn.Linear(config.hidden_dim, config.odim)
         self._frontend = Frontend()
-        self._stream_state = None
+        self._stream_state: Optional[StreamingState] = None
 
-    def __call__(self, features: mx.array, caches=None):
+    def __call__(
+        self,
+        features: mx.array,
+        caches: Optional[Sequence[Optional[mx.array]]] = None,
+    ) -> tuple[mx.array, List[mx.array]]:
         """Normalized features (batch, frames, 80) -> probabilities and caches.
 
         Caches use MLX layout (batch, history, projection_dim). Evaluate returned
@@ -62,7 +81,7 @@ class Model(nn.Module):
         return mx.sigmoid(self.out(features)), caches
 
     @staticmethod
-    def post_load_hook(model, model_path):
+    def post_load_hook(model: "Model", model_path: str | Path) -> "Model":
         path = Path(model_path) / "cmvn.json"
         with path.open() as f:
             cmvn = json.load(f)
@@ -86,7 +105,9 @@ class Model(nn.Module):
         """Reset the state used by detect_chunk."""
         self._stream_state = None
 
-    def _infer_chunk(self, pcm, state):
+    def _infer_chunk(
+        self, pcm: NDArray[np.float32], state: StreamingState
+    ) -> NDArray[np.float32]:
         if state.finalized:
             raise ValueError("Stream is finalized; create a new initial_state()")
         pending = np.concatenate([state.pending, pcm])
@@ -105,13 +126,20 @@ class Model(nn.Module):
         return np.concatenate(outputs) if outputs else np.empty(0, np.float32)
 
     @staticmethod
-    def _process(probabilities, state):
+    def _process(
+        probabilities: Iterable[SupportsFloat], state: StreamingState
+    ) -> List[StreamVadFrameResult]:
         results = [state.postprocessor.process_one_frame(p) for p in probabilities]
         if results:
             state.last_result = results[-1]
         return results
 
-    def feed(self, chunk, state=None, sample_rate=16000):
+    def feed(
+        self,
+        chunk: ArrayLike | mx.array,
+        state: Optional[StreamingState] = None,
+        sample_rate: int = 16000,
+    ) -> tuple[List[StreamVadFrameResult], StreamingState]:
         """Return (frame_results, state) for an arbitrary-size audio chunk.
 
         Float audio is normalized to [-1, 1]; int16 audio is PCM. The first result
@@ -126,14 +154,18 @@ class Model(nn.Module):
         state = self.initial_state() if state is None else state
         return self._process(self._infer_chunk(pcm, state), state), state
 
-    def detect_chunk(self, audio_chunk, sample_rate=16000):
+    def detect_chunk(
+        self, audio_chunk: ArrayLike | mx.array, sample_rate: int = 16000
+    ) -> List[StreamVadFrameResult]:
         """Stateful convenience API. Call reset() before starting a new stream."""
         results, self._stream_state = self.feed(
             audio_chunk, self._stream_state, sample_rate
         )
         return results
 
-    def flush(self, state=None):
+    def flush(
+        self, state: Optional[StreamingState] = None
+    ) -> List[StreamVadFrameResult]:
         """Close an active segment at the last complete frame; discard partial audio.
 
         Returns zero or one end event. Call once after the final chunk. This does
@@ -161,7 +193,9 @@ class Model(nn.Module):
         post.last_speech_start_frame = -1
         return [result]
 
-    def _prepare_audio(self, audio, sample_rate):
+    def _prepare_audio(
+        self, audio: str | Path | ArrayLike | mx.array, sample_rate: Optional[int]
+    ) -> NDArray[np.float32]:
         if isinstance(audio, (str, Path)):
             from mlx_audio.audio_io import read
 
@@ -178,7 +212,9 @@ class Model(nn.Module):
             pcm = resample_audio(pcm, sample_rate, self.sample_rate)
         return pcm
 
-    def _detect(self, audio, sample_rate):
+    def _detect(
+        self, audio: str | Path | ArrayLike | mx.array, sample_rate: Optional[int]
+    ) -> tuple[List[StreamVadFrameResult], NDArray[np.float32], int]:
         pcm = self._prepare_audio(audio, sample_rate)
         state = self.initial_state()
         probabilities = self._infer_chunk(pcm, state)
@@ -186,7 +222,9 @@ class Model(nn.Module):
         return results, probabilities, len(pcm)
 
     @staticmethod
-    def results_to_timestamps(results):
+    def results_to_timestamps(
+        results: Iterable[StreamVadFrameResult],
+    ) -> List[tuple[float, float]]:
         """Convert 1-based frame events to (start, end) seconds, as in FireRedVAD."""
         timestamps = []
         start = None
@@ -204,28 +242,41 @@ class Model(nn.Module):
             timestamps.append((start / 100, max(0, last_frame - 1) / 100))
         return timestamps
 
-    def detect_full(self, audio, sample_rate=None):
-        """Return (frame_results, {dur, timestamps[, wav_path]}) in upstream format.
+    def detect_full(
+        self,
+        audio: str | Path | ArrayLike | mx.array,
+        sample_rate: Optional[int] = None,
+    ) -> tuple[List[StreamVadFrameResult], DetectionSummary]:
+        """Return (frame_results, {duration, timestamps[, wav_path]}) in upstream format.
 
         Uses an independent state and preserves context across internal chunks.
         Timestamps are seconds on the 10 ms frame grid; incomplete end windows
         are discarded, following Kaldi snip_edges=True.
         """
         results, _, samples = self._detect(audio, sample_rate)
-        output = {
-            "dur": round(samples / self.sample_rate, 3),
+        output: DetectionSummary = {
+            "duration": round(samples / self.sample_rate, 3),
             "timestamps": self.results_to_timestamps(results),
         }
         if isinstance(audio, (str, Path)):
             output["wav_path"] = str(audio)
         return results, output
 
-    def predict_proba(self, audio, sample_rate=None):
+    def predict_proba(
+        self,
+        audio: str | Path | ArrayLike | mx.array,
+        sample_rate: Optional[int] = None,
+    ) -> mx.array:
         """Return unrounded probabilities, one per complete 10 ms feature frame."""
         _, probabilities, _ = self._detect(audio, sample_rate)
         return mx.array(probabilities)
 
-    def generate(self, audio, sample_rate=None, return_seconds=False):
+    def generate(
+        self,
+        audio: str | Path | ArrayLike | mx.array,
+        sample_rate: Optional[int] = None,
+        return_seconds: bool = False,
+    ) -> VADOutput:
         results, probabilities, samples = self._detect(audio, sample_rate)
         timestamps = self.results_to_timestamps(results)
         scale = 1 if return_seconds else self.sample_rate
@@ -241,5 +292,10 @@ class Model(nn.Module):
             sample_rate=self.sample_rate,
         )
 
-    def get_speech_timestamps(self, audio, sample_rate=None, return_seconds=False):
+    def get_speech_timestamps(
+        self,
+        audio: str | Path | ArrayLike | mx.array,
+        sample_rate: Optional[int] = None,
+        return_seconds: bool = False,
+    ) -> List[SpeechTimestamp]:
         return self.generate(audio, sample_rate, return_seconds).timestamps

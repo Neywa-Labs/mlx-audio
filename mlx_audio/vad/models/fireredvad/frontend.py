@@ -1,7 +1,12 @@
 """Native MLX Kaldi fbank: 25 ms Povey windows, 10 ms hop, snip_edges=True."""
 
+from __future__ import annotations
+
+from typing import Optional
+
 import mlx.core as mx
 import numpy as np
+from numpy.typing import ArrayLike, NDArray
 
 from mlx_audio.dsp import get_mel_banks_kaldi
 
@@ -10,7 +15,11 @@ class Frontend:
     frame_length = 400
     frame_shift = 160
 
-    def __init__(self, mean=None, inverse_std=None):
+    def __init__(
+        self,
+        mean: Optional[ArrayLike | mx.array] = None,
+        inverse_std: Optional[ArrayLike | mx.array] = None,
+    ):
         self.mean = mx.array(np.zeros(80) if mean is None else mean, mx.float32)
         self.inverse_std = mx.array(
             np.ones(80) if inverse_std is None else inverse_std, mx.float32
@@ -49,7 +58,7 @@ class Frontend:
         return (features - self.mean) * self.inverse_std
 
 
-def to_pcm(audio) -> np.ndarray:
+def to_pcm(audio: ArrayLike | mx.array) -> NDArray[np.float32]:
     """Accept normalized floating point or signed 16-bit PCM mono audio."""
     array = np.asarray(audio)
     if array.ndim != 1:

@@ -1,11 +1,15 @@
 """Convert an official FireRed Stream-VAD checkpoint to native MLX weights."""
 
+from __future__ import annotations
+
 import argparse
 import json
 import re
 import shutil
+from collections.abc import Mapping
 from dataclasses import asdict
 from pathlib import Path
+from typing import TYPE_CHECKING
 
 import mlx.core as mx
 import numpy as np
@@ -13,8 +17,11 @@ import numpy as np
 from .config import ModelConfig
 from .fireredvad import Model
 
+if TYPE_CHECKING:
+    import torch
 
-def config_from_args(args):
+
+def config_from_args(args: argparse.Namespace | dict[str, int]) -> ModelConfig:
     args = vars(args) if not isinstance(args, dict) else args
     if args["N2"] != 0:
         raise ValueError("Only the causal Stream-VAD checkpoint (N2=0) is supported")
@@ -30,7 +37,7 @@ def config_from_args(args):
     )
 
 
-def convert_weights(weights):
+def convert_weights(weights: Mapping[str, torch.Tensor]) -> dict[str, mx.array]:
     converted = {}
     for key, value in weights.items():
         key = re.sub(r"\.fc([12])\.0\.", r".fc\1.", key)
@@ -42,7 +49,7 @@ def convert_weights(weights):
     return converted
 
 
-def read_cmvn(path):
+def read_cmvn(path: str | Path) -> dict[str, list[float]]:
     try:
         import kaldiio
     except ImportError as e:
@@ -62,7 +69,7 @@ def read_cmvn(path):
     }
 
 
-def convert(model_dir, output_dir):
+def convert(model_dir: str | Path, output_dir: str | Path) -> Path:
     """Read official model.pth.tar and cmvn.ark; write config/CMVN/safetensors."""
     try:
         import torch

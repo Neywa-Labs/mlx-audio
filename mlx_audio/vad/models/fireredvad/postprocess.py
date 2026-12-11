@@ -11,7 +11,7 @@ from dataclasses import dataclass
 @dataclass
 class StreamVadFrameResult:
     frame_idx: int  # 1-based
-    is_speech: bool
+    is_speech: int  # 0 or 1
     raw_prob: float
     smoothed_prob: float
     is_speech_start: bool = False
@@ -31,12 +31,12 @@ class VadState(enum.Enum):
 class StreamVadPostprocessor:
     def __init__(
         self,
-        smooth_window_size,
-        speech_threshold,
-        pad_start_frame,
-        min_speech_frame,
-        max_speech_frame,
-        min_silence_frame,
+        smooth_window_size: int,
+        speech_threshold: float,
+        pad_start_frame: int,
+        min_speech_frame: int,
+        max_speech_frame: int,
+        min_silence_frame: int,
     ):
         self.smooth_window_size = max(1, smooth_window_size)
         self.speech_threshold = speech_threshold
@@ -46,10 +46,10 @@ class StreamVadPostprocessor:
         self.min_silence_frame = min_silence_frame
         self.reset()
 
-    def reset(self):
+    def reset(self) -> None:
         self.frame_cnt = 0
         # smooth window
-        self.smooth_window = deque()
+        self.smooth_window: deque[float] = deque()
         self.smooth_window_sum = 0.0
         # state transition
         self.state = VadState.SILENCE
@@ -59,7 +59,7 @@ class StreamVadPostprocessor:
         self.last_speech_start_frame = -1
         self.last_speech_end_frame = -1
 
-    def process_one_frame(self, raw_prob):
+    def process_one_frame(self, raw_prob: float) -> StreamVadFrameResult:
         raw_prob = float(raw_prob)
         if not 0.0 <= raw_prob <= 1.0:
             raise ValueError("Probability must be finite and in [0, 1]")
@@ -80,7 +80,7 @@ class StreamVadPostprocessor:
 
         return result
 
-    def smooth_prob(self, prob):
+    def smooth_prob(self, prob: float) -> float:
         if self.smooth_window_size <= 1:
             return prob
         self.smooth_window.append(prob)
@@ -91,10 +91,12 @@ class StreamVadPostprocessor:
         smoothed_prob = self.smooth_window_sum / len(self.smooth_window)
         return smoothed_prob
 
-    def apply_threshold(self, prob):
+    def apply_threshold(self, prob: float) -> int:
         return int(prob >= self.speech_threshold)
 
-    def state_transition(self, is_speech, result):
+    def state_transition(
+        self, is_speech: int, result: StreamVadFrameResult
+    ) -> StreamVadFrameResult:
         if self.hit_max_speech:
             result.is_speech_start = True
             result.speech_start_frame = self.frame_cnt

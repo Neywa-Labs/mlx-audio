@@ -2,6 +2,11 @@
 # Copyright 2026 Xiaohongshu (Kaituo Xu, Wenpeng Li, Kai Huang, Kun Liu).
 # Licensed under Apache-2.0; see LICENSE in this directory.
 
+from __future__ import annotations
+
+from collections.abc import Sequence
+from typing import Optional
+
 import mlx.core as mx
 import mlx.nn as nn
 
@@ -21,7 +26,9 @@ class FSMN(nn.Module):
             bias=False,
         )
 
-    def __call__(self, x, cache=None):
+    def __call__(
+        self, x: mx.array, cache: Optional[mx.array] = None
+    ) -> tuple[mx.array, mx.array]:
         if cache is None:
             cache = mx.zeros((x.shape[0], self.padding, x.shape[2]), dtype=x.dtype)
         expected = (x.shape[0], self.padding, x.shape[2])
@@ -44,7 +51,9 @@ class DFSMNBlock(nn.Module):
         self.fc2 = nn.Linear(config.hidden_dim, config.projection_dim, bias=False)
         self.fsmn = FSMN(config)
 
-    def __call__(self, x, cache=None):
+    def __call__(
+        self, x: mx.array, cache: Optional[mx.array] = None
+    ) -> tuple[mx.array, mx.array]:
         memory, cache = self.fsmn(self.fc2(nn.relu(self.fc1(x))), cache)
         return memory + x, cache
 
@@ -64,7 +73,9 @@ class DFSMN(nn.Module):
             for i in range(config.num_dnn_layers)
         ]
 
-    def __call__(self, x, caches=None):
+    def __call__(
+        self, x: mx.array, caches: Optional[Sequence[Optional[mx.array]]] = None
+    ) -> tuple[mx.array, list[mx.array]]:
         if caches is None:
             caches = [None] * (len(self.fsmns) + 1)
         if len(caches) != len(self.fsmns) + 1:
