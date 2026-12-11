@@ -963,9 +963,10 @@ def compute_fbank_kaldi(
     row_means = mx.mean(strided_input, axis=1, keepdims=True)
     strided_input = strided_input - row_means
 
-    # Apply preemphasis
+    # Apply preemphasis. Kaldi treats each frame as starting with a copy of its
+    # first sample, so that sample is scaled by (1 - preemphasis).
     if preemphasis != 0.0:
-        first_col = strided_input[:, 0:1]
+        first_col = strided_input[:, 0:1] * (1.0 - preemphasis)
         other_cols = strided_input[:, 1:] - preemphasis * strided_input[:, :-1]
         strided_input = mx.concatenate([first_col, other_cols], axis=1)
 

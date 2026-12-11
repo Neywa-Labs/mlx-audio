@@ -559,3 +559,45 @@ def test_normalize_loudness_empty_input():
     empty = np.zeros(0, dtype=np.float64)
     normalized = normalize_loudness(empty, -30.0, -18.0)
     assert normalized.size == 0
+
+
+@pytest.mark.parametrize("win_type", ["hamming", "rectangular"])
+def test_compute_fbank_kaldi_preemphasis_matches_kaldi(win_type):
+    """Kaldi's Preemphasize and torchaudio's kaldi.fbank both scale the first
+    sample of each frame by (1 - coeff), as if the frame started with a copy of
+    that sample. Hamming and rectangular windows keep that sample's weight."""
+    import mlx.core as mx
+
+    from mlx_audio.dsp import compute_fbank_kaldi, get_mel_banks_kaldi
+
+    rate, size, shift, coeff = 16000, 400, 160, 0.97
+    t = np.arange(rate // 4) / rate
+    rng = np.random.default_rng(0)
+    wave = 3000 * np.sin(2 * np.pi * 150 * t) + 300 * rng.standard_normal(t.size)
+
+    # torchaudio.compliance.kaldi.fbank with snip_edges=True and dither=0.
+    count = 1 + (wave.size - size) // shift
+    frames = wave[np.arange(count)[:, None] * shift + np.arange(size)]
+    frames = frames - frames.mean(axis=1, keepdims=True)
+    previous = np.concatenate([frames[:, :1], frames[:, :-1]], axis=1)
+    frames = frames - coeff * previous
+    if win_type == "hamming":
+        n = np.arange(size)
+        frames = frames * (0.54 - 0.46 * np.cos(2 * np.pi * n / (size - 1)))
+    power = np.abs(np.fft.rfft(frames, n=512, axis=1)) ** 2
+    banks, _ = get_mel_banks_kaldi(80, 512, float(rate), 20.0, 0.0)
+    banks = np.pad(np.array(banks, dtype=np.float64), ((0, 0), (0, 1)))
+    expected = np.log(np.maximum(power @ banks.T, 1e-8))
+
+    actual = compute_fbank_kaldi(
+        mx.array(wave.astype(np.float32)),
+        sample_rate=rate,
+        win_len=size,
+        win_inc=shift,
+        num_mels=80,
+        win_type=win_type,
+        preemphasis=coeff,
+        dither=0.0,
+    )
+
+    np.testing.assert_allclose(np.array(actual), expected, atol=2e-3)
