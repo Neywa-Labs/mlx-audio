@@ -163,12 +163,18 @@ def _normalize_ctc_piece(piece: str) -> str:
 
 
 def _group_word_pieces(pieces: list[str], language: str) -> list[list[str]]:
-    """Tokenizer pieces grouped into words (a word starts with "▁"); in Chinese and Japanese, one piece each."""
-    if language in _NO_SPACE_LANGS:
-        return [[piece] for piece in pieces]
+    """Group by word starts, or by decoded piece in Chinese and Japanese."""
+    no_space = language in _NO_SPACE_LANGS
     words = []
     for piece in pieces:
-        if words and not piece.startswith(SPM_WORD_START):
+        if no_space:
+            # UTF-8 continuation bytes belong to the same character as the lead byte.
+            continuation = BYTE_FALLBACK_PIECE.fullmatch(piece) and (
+                0x80 <= int(piece[3:5], 16) < 0xC0
+            )
+        else:
+            continuation = not piece.startswith(SPM_WORD_START)
+        if words and continuation:
             words[-1].append(piece)
         else:
             words.append([piece])

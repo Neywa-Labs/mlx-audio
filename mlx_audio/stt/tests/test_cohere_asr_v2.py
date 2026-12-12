@@ -5,10 +5,11 @@ import mlx.nn as nn
 import numpy as np
 import pytest
 from mlx.utils import tree_flatten
+from tokenizers import Tokenizer, decoders, models
 
 from mlx_audio.convert import build_quant_predicate
 from mlx_audio.stt.models.cohere_asr_v2 import Model, ModelConfig, load_source_weights
-from mlx_audio.stt.models.cohere_asr_v2.alignment import ctc_spans
+from mlx_audio.stt.models.cohere_asr_v2.alignment import WordAligner, ctc_spans
 from mlx_audio.stt.utils import MODEL_REMAPPING
 from mlx_audio.utils import get_model_class
 
@@ -86,6 +87,24 @@ def test_ctc_alignment_requires_blank_between_repeated_labels():
     assert ctc_spans(logits, [0, 0], blank=2) == [(1, 2), (3, 4)]
     with pytest.raises(ValueError, match="Not enough"):
         ctc_spans(logits[:2], [0, 0], blank=2)
+
+
+@pytest.mark.parametrize("language", ["ja", "zh"])
+def test_word_timestamps_for_byte_fallback(language):
+    vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
+    tokenizer = Tokenizer(models.BPE(vocab, [], byte_fallback=True))
+    tokenizer.decoder = decoders.ByteFallback()
+    aligner = WordAligner(tokenizer)
+
+    # One 80 ms CTC frame per byte, three bytes per character.
+    labels = [aligner.vocab[piece] for piece in tokenizer.encode("捨顺").tokens]
+    logits = np.full((6, len(aligner.vocab) + 1), -10.0)
+    logits[np.arange(6), labels] = 10.0
+    words = aligner.align("捨顺", language, logits, np.zeros((48, 2)), 48)
+    assert [(w["word"], w["start"], w["end"]) for w in words] == [
+        ("捨", 0.0, 0.24),
+        ("顺", 0.24, 0.48),
+    ]
 
 
 @pytest.mark.parametrize("boundary_layer", [18, 24])
