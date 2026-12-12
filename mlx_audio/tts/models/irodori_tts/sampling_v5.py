@@ -181,7 +181,8 @@ def sample_euler_rf_cfg_v5(
 
     ``latent_mask`` (B, S) marks the frames to generate. ``untagged_text`` is
     the transcript without its tags, as ``(states, mask)``; with it the tags are
-    guided by their own scale and interval.
+    guided by their own scale and interval. Rows without tags have an empty
+    untagged mask and receive no tag correction.
     """
     guidance = CfgGuidanceV5() if guidance is None else guidance
     mode = str(cfg_guidance_mode).strip().lower()
@@ -224,9 +225,11 @@ def sample_euler_rf_cfg_v5(
     mask_cond = cond.context_mask()
     mask_drop = {name: cond.drop(name).context_mask() for name in CONDITION_NAMES}
     mask_tag: Optional[mx.array] = None
+    tag_rows = None
 
     if untagged_text is not None and any(coef != 0.0 for coef in tag_coefs):
-        if bool(mx.any(untagged_text[1])):
+        tag_rows = mx.any(untagged_text[1], axis=1)
+        if bool(mx.any(tag_rows)):
             scales["tag"] = float(guidance.scale_tag)
             plain = cond.with_text(untagged_text[0], untagged_text[1])
             kv_text_untagged = model.project_condition("text", plain.text)
@@ -240,7 +243,16 @@ def sample_euler_rf_cfg_v5(
         # Only the states change; missing references and padding stay masked.
         mask_drop["speaker"] = mask_cond
 
-    if speaker_kv_scale is not None:
+    speaker_kv_min_t = (
+        DEFAULT_SPEAKER_KV_MIN_T
+        if speaker_kv_min_t is None
+        else float(speaker_kv_min_t)
+    )
+    # A threshold above the first step is never crossed on the way down.
+    speaker_kv_active = (
+        speaker_kv_scale is not None and float(schedule[0]) >= speaker_kv_min_t
+    )
+    if speaker_kv_active:
         kv["speaker"] = _scale_kv(
             kv["speaker"], float(speaker_kv_scale), speaker_kv_max_layers
         )
@@ -248,9 +260,6 @@ def sample_euler_rf_cfg_v5(
             kv_speaker_noise = _scale_kv(
                 kv_speaker_noise, float(speaker_kv_scale), speaker_kv_max_layers
             )
-    speaker_kv_active = speaker_kv_scale is not None
-    if speaker_kv_active and speaker_kv_min_t is None:
-        speaker_kv_min_t = DEFAULT_SPEAKER_KV_MIN_T
 
     for name in ("text", "speaker", "voice", "style", "prefix"):
         mx.eval(kv[name])
@@ -316,15 +325,7 @@ def sample_euler_rf_cfg_v5(
         t_arr = mx.full((batch,), t, dtype=mx.float32)
         active = active_per_step[index]
 
-        full = evaluate(None, t_arr)
-        velocity = full
-        if active and mode == "independent":
-            # Every term compares the fully conditioned prediction with the
-            # branch that drops one condition, never with the running sum.
-            for name in active:
-                scale = tag_coefs[index] if name == "tag" else scales[name]
-                velocity = velocity + scale * (full - evaluate(name, t_arr))
-        elif active:
+        if active and mode == "alternating":
             # One guided condition per step, in turn; the tag term rides on the
             # text turn.
             turns = [
@@ -332,22 +333,29 @@ def sample_euler_rf_cfg_v5(
                 for name in alternating_names
                 if name in active or (name == "text" and "tag" in active)
             ]
-            name = turns[index % len(turns)]
-            if name in active:
-                velocity = velocity + scales[name] * (full - evaluate(name, t_arr))
-            if name == "text" and "tag" in active:
-                velocity = velocity + tag_coefs[index] * (full - evaluate("tag", t_arr))
+            turn = turns[index % len(turns)]
+            active = tuple(
+                name
+                for name in active
+                if name == turn or (turn == "text" and name == "tag")
+            )
+
+        full = evaluate(None, t_arr)
+        velocity = full
+        for name in active:
+            # Compare against the fully conditioned prediction, never the running sum.
+            delta = full - evaluate(name, t_arr)
+            if name == "tag" and batch > 1:
+                delta = mx.where(tag_rows[:, None, None], delta, 0.0)
+            scale = tag_coefs[index] if name == "tag" else scales[name]
+            velocity = velocity + scale * delta
 
         if rescale_k is not None and rescale_sigma is not None:
             velocity = temporal_score_rescale(
                 velocity, x_t, t, float(rescale_k), float(rescale_sigma)
             )
 
-        if (
-            speaker_kv_active
-            and speaker_kv_min_t is not None
-            and t_next < speaker_kv_min_t <= t
-        ):
+        if speaker_kv_active and t_next < speaker_kv_min_t:
             inverse = 1.0 / float(speaker_kv_scale)
             kv["speaker"] = _scale_kv(kv["speaker"], inverse, speaker_kv_max_layers)
             if kv_speaker_noise is not None:

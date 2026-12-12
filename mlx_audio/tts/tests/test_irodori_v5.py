@@ -623,6 +623,28 @@ def test_no_tag_branch_without_tagged_text():
     assert "tag" not in [branch for _, branch in model.calls]
 
 
+@pytest.mark.parametrize("mode", ["independent", "alternating"])
+def test_tag_guidance_only_changes_tagged_rows(mode):
+    cond = _conditions(batch=2)
+    plain_mask = mx.array([[True, False], [False, False]])
+
+    def sample(tag_scale):
+        return sample_euler_rf_cfg_v5(
+            _StubModel(),
+            cond,
+            mx.ones((2, 3), dtype=mx.bool_),
+            guidance=CfgGuidanceV5(scale_tag=tag_scale),
+            cfg_guidance_mode=mode,
+            untagged_text=(mx.zeros_like(cond.text), plain_mask),
+            num_steps=1,
+        )
+
+    baseline = sample(3.0)  # Same as text guidance, so no separate tag term.
+    guided = sample(5.0)
+    assert not mx.array_equal(guided[0], baseline[0])
+    assert mx.array_equal(guided[1], baseline[1])
+
+
 def test_speaker_guidance_is_skipped_when_no_row_has_a_speaker():
     model = _StubModel()
     # Speaker guidance is the only term left on and the row has no speaker, so
@@ -642,16 +664,21 @@ def test_speaker_guidance_is_skipped_when_no_row_has_a_speaker():
     assert len(model.calls) == 1
 
 
-def test_speaker_kv_scale_rolls_back_at_its_threshold():
+@pytest.mark.parametrize("threshold", [0.0, 0.5, 0.999, 1.0])
+def test_speaker_kv_scale_rolls_back_at_its_threshold(threshold):
     model = _StubModel()
     guidance = CfgGuidanceV5(scale_text=0.0, scale_speaker=0.0, scale_tag=0.0)
-    _run(model, steps=4, guidance=guidance, speaker_kv_scale=2.0, speaker_kv_min_t=0.5)
-    # Scaled while t >= 0.5, back to 1.0 once the step crosses it.
+    _run(
+        model,
+        steps=4,
+        guidance=guidance,
+        speaker_kv_scale=2.0,
+        speaker_kv_min_t=threshold,
+    )
+    # The first step is at 0.999, so a threshold of 1.0 never scales the cache.
     times = [t for t, _ in model.calls]
     scales = model.speaker_kv_scales
-    for t, scale in zip(times, scales):
-        assert scale == (2.0 if t >= 0.5 else 1.0), (t, scale)
-    assert 1.0 in scales and 2.0 in scales
+    assert scales == [2.0 if t >= threshold else 1.0 for t in times]
 
 
 def test_noise_speaker_uncond_replaces_the_states_and_keeps_the_mask():
@@ -809,6 +836,118 @@ def test_duration_requires_the_bracket_code_table():
     predictor.bracket_codes = mx.zeros((64,), dtype=mx.int8)
     with pytest.raises(RuntimeError, match="bracket code table"):
         _predict(predictor, [WORD])
+
+
+# ---------------------------------------------------------- public generation
+
+
+def _tiny_v5(flow="rf_velocity"):
+    from mlx_audio.tts.models.irodori_tts import Model
+
+    mx.random.seed(42)
+    dit = IrodoriV5DiTConfig(
+        flow_parameterization=flow,
+        latent_dim=4,
+        model_dim=16,
+        num_heads=2,
+        num_layers=1,
+        text_vocab_size=128,
+        text_special_tokens=[],
+        text_encoder_config={
+            "vocab_size": 128,
+            "hidden_size": 16,
+            "intermediate_size": 32,
+            "num_hidden_layers": 1,
+            "num_attention_heads": 2,
+        },
+        text_dim=16,
+        caption_dim=16,
+        speaker_dim=16,
+        speaker_layers=1,
+        speaker_heads=2,
+        prefix_dim=16,
+        prefix_layers=1,
+        prefix_heads=2,
+        timestep_embed_dim=16,
+        adaln_rank=4,
+        duration_hidden_dim=16,
+        duration_layers=1,
+    )
+    model = Model(
+        ModelConfig(
+            model_version=5,
+            dit=dit,
+            sampler=SamplerV5Config(num_steps=1),
+            sample_rate=100,
+            audio_downsample_factor=4,
+        )
+    )
+    model._tokenizer = _FakeTokenizer()
+    model.model.duration_predictor.bracket_codes = mx.array(
+        [bracket_code(chr(i)) for i in range(128)], dtype=mx.int8
+    )
+    return model
+
+
+def test_v5_instruct_with_explicit_style_keeps_the_voice():
+    model = _tiny_v5()
+    # Expose the sampled frames directly through the audio API.
+    model.dacvae = SimpleNamespace(
+        decode=lambda x, **kwargs: x.transpose(0, 2, 1).reshape(1, -1, 1)
+    )
+
+    def audio(**kwargs):
+        return next(model.generate("hi", style_caption="fast", **kwargs)).audio
+
+    aliased = audio(instruct="deep")
+    assert mx.array_equal(aliased, audio(voice_caption="deep"))
+    assert mx.array_equal(aliased, audio(voice_caption="deep", instruct="other"))
+    assert not mx.array_equal(aliased, audio())
+    latent, _ = model.generate_latents("hi", instruct="deep", style_caption="fast")
+    assert mx.array_equal(aliased, latent.reshape(-1))
+
+
+@pytest.mark.parametrize("flow", ["rf_velocity", "meanflow"])
+def test_v5_generate_latents_with_encoded_reference(flow):
+    model = _tiny_v5(flow)
+    assert model.dacvae is None
+    # The last frame of this patch should be equivalent to zero padding.
+    ref = mx.ones((1, 4, model.config.dit.latent_dim))
+    mask = mx.array([[True, True, True, False]])
+    latent, frames = model.generate_latents(
+        "hi", ref_latent=ref, ref_mask=mask, caption="fast", seconds=1.0
+    )
+    assert frames == 25
+    assert latent.shape == (1, frames, model.config.dit.latent_dim)
+    assert mx.all(mx.isfinite(latent))
+    cropped, _ = model.generate_latents(
+        "hi", ref_latent=ref[:, :3], style_caption="fast", seconds=1.0
+    )
+    assert mx.array_equal(latent, cropped)
+    unmasked, _ = model.generate_latents(
+        "hi", ref_latent=ref, style_caption="fast", seconds=1.0
+    )
+    assert not mx.array_equal(latent, unmasked)
+    with pytest.raises(ValueError, match="voice_caption"):
+        model.generate_latents("hi", ref_latent=ref, voice_caption="deep")
+
+
+def test_v5_generate_latents_uses_checkpoint_length_limits():
+    model = _tiny_v5()
+    latent, frames = model.generate_latents("hi", duration_scale=2.0)
+    assert frames == round(3 * 8.2 * 2.0)  # BOS and two characters
+    assert latent.shape[1] == frames
+    _, frames = model.generate_latents("hi", seconds=31.0)
+    assert frames == 31 * 25
+
+
+def test_v5_generate_latents_rejects_conflicting_references():
+    model = _tiny_v5()
+    ref = mx.ones((1, 4, model.config.dit.latent_dim))
+    with pytest.raises(ValueError, match="ref_audio and ref_latent"):
+        model.generate_latents("hi", ref_audio="ref.wav", ref_latent=ref)
+    with pytest.raises(ValueError, match="ref_mask"):
+        model.generate_latents("hi", ref_latent=ref, ref_mask=mx.ones((1, 2)))
 
 
 # ----------------------------------------------------------------- loudness

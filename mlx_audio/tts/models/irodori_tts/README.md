@@ -143,10 +143,10 @@ generate_audio(
 )
 ```
 
-`instruct` (the shared mlx-audio option, also `--instruct` on the command line)
-stands in for whichever of the two the request still has room for: it is the
-Style caption when `ref_audio` already chooses the voice, and the Voice caption
-otherwise.
+`instruct` (also `--instruct` on the command line) supplies the Style caption
+when you provide a speaker reference and the Voice caption otherwise.
+An explicit caption takes precedence for its own role. For example, you can
+combine `instruct` with `style_caption` to design a voice and set its delivery.
 
 ### Tags
 
@@ -210,9 +210,12 @@ recent part.
 
 ### Length
 
-One generation covers up to 60 seconds; longer texts are generated piece by
-piece with continuation. Without `seconds` the duration predictor decides, and
-`duration_scale` stretches its result:
+Each call generates one clip of up to 60 seconds. For longer passages, split
+the text yourself and use [continuation](#continuation) for each subsequent
+clip. Keep the combined transcript and new text within the 1,024-token limit.
+
+Without `seconds`, the duration predictor sets the length and
+`duration_scale` stretches its estimate.
 
 ```python
 generate_audio(

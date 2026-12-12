@@ -408,20 +408,48 @@ class Model(nn.Module):
     def generate_latents(
         self,
         text: str,
-        ref_latent: Optional[mx.array] = None,
-        ref_mask: Optional[mx.array] = None,
-        caption: Optional[str] = None,
-        rng_seed: int = 0,
-        seconds: Optional[float] = None,
-        duration_scale: float = 1.0,
-        min_seconds: float = 0.5,
-        max_seconds: float = 30.0,
+        ref_latent: mx.array | None = None,
+        ref_mask: mx.array | None = None,
+        caption: str | None = None,
+        rng_seed: int | None = None,
+        seconds: float | None = None,
+        duration_scale: float | None = None,
+        min_seconds: float | None = None,
+        max_seconds: float | None = None,
         **sampling_kwargs,
     ) -> tuple[mx.array, int]:
         """
         Generate latents from text and optional reference audio.
         Returns (latent, latent_steps) where latent_steps is the number of frames.
+
+        For v5, ref_latent is (1, frames, latent_dim) with an optional boolean
+        ref_mask of shape (1, frames). Only waveform inputs require DACVAE.
         """
+        if self.config.is_v5:
+            instruct = sampling_kwargs.pop("instruct", None)
+            sampling_kwargs.update(
+                duration_scale=duration_scale,
+                min_seconds=min_seconds,
+                max_seconds=max_seconds,
+            )
+            if rng_seed is not None:
+                sampling_kwargs["rng_seed"] = rng_seed
+            latent, _, _, _ = self._generate_latents_v5(
+                text,
+                options=self._v5_options(sampling_kwargs),
+                ref_latent=ref_latent,
+                ref_mask=ref_mask,
+                caption=caption or instruct,
+                seconds=seconds,
+                **sampling_kwargs,
+            )
+            return latent, latent.shape[1]
+
+        # Preserve the defaults for direct v1-v4.1 calls.
+        rng_seed = 0 if rng_seed is None else rng_seed
+        duration_scale = 1.0 if duration_scale is None else duration_scale
+        min_seconds = 0.5 if min_seconds is None else min_seconds
+        max_seconds = 30.0 if max_seconds is None else max_seconds
         text_input_ids, text_mask = self._prepare_text(text)
 
         caption_input_ids: Optional[mx.array] = None
@@ -791,7 +819,10 @@ class Model(nn.Module):
         kept as it returns it, so the last partial frame of a reference or of
         a continuation stays, as upstream does.
         """
-        assert self.dacvae is not None, "DACVAE not loaded"
+        if self.dacvae is None:
+            raise ValueError(
+                "Encoding reference or continuation audio requires DACVAE."
+            )
         latent = self.dacvae.encode(audio[:, :, None])  # (1, D, T) channels-first
         return mx.transpose(latent, (0, 2, 1))  # (1, T, D)
 
@@ -906,45 +937,58 @@ class Model(nn.Module):
         mx.eval(audio)
         return audio[:, context_frames * hop :]
 
-    def _generate_v5(
+    def _generate_latents_v5(
         self,
         text: str,
         *,
+        options: dict,
         ref_audio: str | mx.array | list | None = None,
+        ref_latent: mx.array | None = None,
+        ref_mask: mx.array | None = None,
         caption: str | None = None,
         seed: int | None = None,
         **kwargs,
-    ) -> Generator[GenerationResult, None, None]:
-        """Synthesize one utterance with a v5 checkpoint.
-
-        ``caption`` (``instruct``) is taken as a Style caption when the request
-        clones a reference voice and as a Voice caption otherwise; pass
-        ``voice_caption`` / ``style_caption`` to be explicit. A continuation
-        takes ``continuation_audio`` together with ``original_text``.
-        """
-        if self.dacvae is None:
-            raise ValueError(
-                "Irodori-TTS requires DACVAE to be loaded. "
-                "Use mlx_audio.tts.load(...) or set model.dacvae manually."
-            )
+    ) -> tuple[mx.array, int, int, mx.array | None]:
+        """Return sampled latents, target samples, new token count and decode history."""
         config = self.config
         dit = config.dit
-        options = self._v5_options(kwargs)
-        start_time = time.perf_counter()
-
         _check_v5_options(options, kwargs)
+
+        if ref_latent is not None:
+            if ref_audio is not None:
+                raise ValueError("Supply only one of ref_audio and ref_latent.")
+            if (
+                ref_latent.ndim != 3
+                or ref_latent.shape[0] != 1
+                or ref_latent.shape[2] != dit.latent_dim
+            ):
+                raise ValueError(
+                    f"ref_latent must have shape (1, frames, {dit.latent_dim})."
+                )
+            if ref_mask is None:
+                ref_mask = mx.ones(ref_latent.shape[:2], dtype=mx.bool_)
+            elif ref_mask.shape != ref_latent.shape[:2]:
+                raise ValueError(
+                    "ref_mask must match the first two dimensions of ref_latent."
+                )
+            else:
+                ref_mask = ref_mask.astype(mx.bool_)
+        elif ref_mask is not None:
+            raise ValueError("ref_mask requires ref_latent.")
+        uses_speaker = ref_audio is not None or (
+            ref_mask is not None and bool(mx.any(ref_mask))
+        )
+
         # Captions are tokenized as written (upstream only strips them to decide
         # whether a row has one at all).
         voice_caption = str(kwargs.get("voice_caption") or "")
         style_caption = str(kwargs.get("style_caption") or "")
-        if caption and not voice_caption.strip() and not style_caption.strip():
-            # One caption: the voice when nothing else chooses the speaker,
-            # the delivery when a reference already does.
-            if ref_audio is not None:
+        if caption:
+            if uses_speaker and not style_caption.strip():
                 style_caption = str(caption)
-            else:
+            elif not uses_speaker and not voice_caption.strip():
                 voice_caption = str(caption)
-        if ref_audio is not None and voice_caption.strip():
+        if uses_speaker and voice_caption.strip():
             raise ValueError(
                 "A request takes its voice from one source: voice_caption cannot "
                 "be combined with reference audio."
@@ -1005,8 +1049,7 @@ class Model(nn.Module):
         )
 
         # --- speaker reference
-        uses_speaker = ref_audio is not None
-        if uses_speaker:
+        if ref_audio is not None:
             refs = ref_audio if isinstance(ref_audio, (list, tuple)) else [ref_audio]
             # None asks for the cap the checkpoint was trained with.
             requested_ref_seconds = kwargs.get("max_ref_seconds")
@@ -1020,7 +1063,7 @@ class Model(nn.Module):
                 normalize_db=options["ref_normalize_db"],
                 ensure_max=bool(options["ref_ensure_max"]),
             )
-        else:
+        elif ref_latent is None:
             # One masked placeholder patch stands in for a missing reference.
             ref_latent = mx.zeros((1, dit.speaker_patch_size, dit.latent_dim))
             ref_mask = mx.zeros((1, dit.speaker_patch_size), dtype=mx.bool_)
@@ -1158,7 +1201,24 @@ class Model(nn.Module):
                 sway_coeff=float(options["sway_coeff"]),
                 **sampler_kwargs,
             )
-        latent = latent[:, :target_frames]
+        return latent[:, :target_frames], target_samples, token_count, history
+
+    def _generate_v5(
+        self,
+        text: str,
+        **kwargs,
+    ) -> Generator[GenerationResult, None, None]:
+        """Synthesize one utterance with a v5 checkpoint."""
+        if self.dacvae is None:
+            raise ValueError(
+                "Irodori-TTS requires DACVAE to be loaded. "
+                "Use mlx_audio.tts.load(...) or set model.dacvae manually."
+            )
+        start_time = time.perf_counter()
+        options = self._v5_options(kwargs)
+        latent, target_samples, token_count, history = self._generate_latents_v5(
+            text, options=options, **kwargs
+        )
 
         # --- decode, then cut where the latent goes flat after the speech
         audio_out = self._v5_decode(latent, history)
@@ -1170,7 +1230,7 @@ class Model(nn.Module):
                 std_threshold=float(options["tail_std_threshold"]),
                 mean_threshold=float(options["tail_mean_threshold"]),
             )
-            flattening_samples = flattening * config.audio_downsample_factor
+            flattening_samples = flattening * self.config.audio_downsample_factor
             if flattening_samples > 0:
                 keep_samples = min(keep_samples, flattening_samples)
         audio = audio_out[:, :keep_samples][0]
