@@ -26,4 +26,4 @@ The original checkpoint loads without conversion. The runtime uses MLX-Audio's
 own language-model components and does not require `mlx-lm` or `mlx-vlm`.
 
 See the [model guide](https://github.com/Neywa-Labs/mlx-audio/blob/main/mlx_audio/music/models/ace_music/README.md)
-for streaming behavior, validation, and all controls.
+for streaming behavior and all controls.
