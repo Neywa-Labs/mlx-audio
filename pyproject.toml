@@ -22,7 +22,7 @@ dependencies = [
     # Security floors for the shared HTTP and Hugging Face dependency stack.
     "anyio>=4.14.2",
     "certifi>=2026.10.18",
-    "filelock>=4.2.1",
+    "filelock>=4.3.0",
     "fsspec>=2026.6.0",
     "huggingface_hub>=1.0",
     "jinja2>=3.1.6",
@@ -60,7 +60,7 @@ v2a = [
 server = [
     "fastapi>=0.95.0",
     # FastAPI 0.165.1 passes positional arguments to get_logger that became keyword-only in 1.46.
-    "opentelemetry-api<1.46",
+    "opentelemetry-api>=1.45.2,<1.46",
     "uvicorn[standard]>=0.22.0",
     "python-multipart>=0.0.31",
     # Provides the same webrtcvad import without depending on pkg_resources.
@@ -86,7 +86,7 @@ all = [
     "mlx-lm>=0.31.1",
 
     "fastapi>=0.95.0",
-    "opentelemetry-api<1.46",
+    "opentelemetry-api>=1.45.2,<1.46",
     "python-multipart>=0.0.31",
     "uvicorn[standard]>=0.22.0",
 
