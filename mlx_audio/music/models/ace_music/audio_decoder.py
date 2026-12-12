@@ -1,5 +1,5 @@
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
-# See NOTICE and LICENSE-APACHE-2.0.txt in this directory.
+# See NOTICE in this directory.
 
 """Audio decoder on MLX: audio latents [frames, 128] at 25 Hz to stereo 48 kHz PCM.
 

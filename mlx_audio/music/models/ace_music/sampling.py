@@ -1,5 +1,5 @@
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
-# See NOTICE and LICENSE-APACHE-2.0.txt in this directory.
+# See NOTICE in this directory.
 
 """Flash's count-based repetition penalty and top-k then top-p sampling."""
 

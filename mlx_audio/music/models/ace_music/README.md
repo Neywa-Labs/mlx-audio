@@ -117,5 +117,5 @@ integrated. The `drafter/` weights are optional and are not loaded by this API.
 
 The MLX inference components are adapted from the
 [upstream implementation](https://github.com/ACE-Music/ACE-Music-V1-Flash/tree/54cc0996633b726a1d01c7cec9e05816ef9b758e)
-under Apache-2.0; see [NOTICE](NOTICE) and [the code license](LICENSE-APACHE-2.0.txt).
+under Apache-2.0; see [NOTICE](NOTICE) and [the code license](https://www.apache.org/licenses/LICENSE-2.0).
 The checkpoint carries the separate ACE Music V1 Flash Community License.

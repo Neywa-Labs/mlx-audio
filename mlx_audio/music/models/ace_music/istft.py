@@ -1,5 +1,5 @@
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
-# See NOTICE and LICENSE-APACHE-2.0.txt in this directory.
+# See NOTICE in this directory.
 
 """Inverse STFT overlap-add on the Apple GPU (4096-point Hann window, hop 480, centred)."""
 
