@@ -9286,7 +9286,7 @@ def _tiny_voxcpm2_args():
         num_attention_heads=4,
         num_key_value_heads=2,
         intermediate_size=128,
-        vocab_size=100,
+        vocab_size=128,  # Include the audio special tokens (101–104).
         use_mup=False,
         scale_emb=12,
         scale_depth=1.4,
@@ -9775,6 +9775,65 @@ class TestVoxCPM2Model(unittest.TestCase):
         # Check tokenizer.tokenize was called with prefixed text
         call_args = model.tokenizer.tokenize.call_args[0][0]
         self.assertTrue(call_args.startswith("(A warm voice)"))
+
+    def _tiny_generate_model(self):
+        from unittest.mock import MagicMock
+
+        from mlx_audio.tts.models.voxcpm2.voxcpm2 import Model
+
+        model = Model(_tiny_voxcpm2_args())
+        mx.eval(model.parameters())
+        model.tokenizer = MagicMock()
+        model.tokenizer.tokenize = MagicMock(return_value=["hello"])
+        model.tokenizer.convert_tokens_to_ids = MagicMock(return_value=[1, 2, 3])
+        return model
+
+    def test_generate_clears_cache_before_returning_audio(self):
+        """Library callers of generate() get the MLX buffer cache released."""
+        model = self._tiny_generate_model()
+        calls = []
+        real_eval = mx.eval
+
+        def eval_and_record(*args):
+            calls.append(("eval", args))
+            return real_eval(*args)
+
+        def clear_and_record():
+            calls.append(("clear_cache", ()))
+            clock.perf_counter.return_value = 2.0
+
+        with (
+            patch("mlx_audio.tts.models.voxcpm2.voxcpm2.time") as clock,
+            patch(
+                "mlx_audio.tts.models.voxcpm2.voxcpm2.mx.eval",
+                side_effect=eval_and_record,
+            ),
+            patch(
+                "mlx_audio.tts.models.voxcpm2.voxcpm2.mx.clear_cache",
+                side_effect=clear_and_record,
+            ) as mock_clear_cache,
+        ):
+            clock.perf_counter.return_value = 0.0
+            gen = model.generate(text="Hello", max_tokens=2, min_tokens=0)
+            result = next(gen)
+            # Cleared before the result is returned, so a caller that stops
+            # after the first result is covered too.
+            mock_clear_cache.assert_called_once_with()
+            self.assertEqual(list(gen), [])
+
+        mock_clear_cache.assert_called_once_with()
+        self.assertGreater(result.samples, 0)
+        self.assertEqual(result.processing_time_seconds, 2.0)
+        self.assertAlmostEqual(
+            result.real_time_factor, result.samples / result.sample_rate / 2.0
+        )
+        # The audio is computed before the clear; otherwise its decode buffers
+        # would land in the cache afterwards.
+        names = [name for name, _ in calls]
+        clear_at = names.index("clear_cache")
+        self.assertGreater(clear_at, 0)
+        self.assertEqual(names[clear_at - 1], "eval")
+        self.assertIs(calls[clear_at - 1][1][0], result.audio)
 
 
 class MossFakeTokenizer:
