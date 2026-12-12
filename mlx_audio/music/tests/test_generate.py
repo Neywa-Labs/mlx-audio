@@ -169,3 +169,66 @@ def test_main_reads_lyrics_file(tmp_path, verbose) -> None:
         cfg_scale=1.0,
         negative_prompt=None,
     )
+
+
+def test_ace_options_reach_loader_generation_and_metadata(tmp_path):
+    import json
+
+    model = MagicMock()
+    model.generate.return_value = [
+        SimpleNamespace(
+            audio=mx.zeros((8, 2)),
+            sample_rate=48_000,
+            prompt={"seed": 7, "plan": "piano", "score": "X:1"},
+        )
+    ]
+    metadata = tmp_path / "nested" / "song.json"
+    with patch("mlx_audio.music.generate.load_model", return_value=model) as load:
+        generate_music(
+            caption="piano",
+            lyrics="",
+            model="ACE-Music/ACE-Music-V1-Flash",
+            weight_bits=4,
+            loop_depth=3,
+            generate_score=True,
+            language="en",
+            seed=7,
+            output_path=tmp_path / "song.wav",
+            metadata_output=metadata,
+            verbose=False,
+        )
+    load.assert_called_once_with(
+        "ACE-Music/ACE-Music-V1-Flash", weight_bits=4, loop_depth=3
+    )
+    model.generate.assert_called_once_with(
+        text="piano", lyrics="", seed=7, generate_score=True, language="en"
+    )
+    assert json.loads(metadata.read_text()) == model.generate.return_value[0].prompt
+
+
+def test_cli_reads_ace_score_and_passes_load_options(tmp_path):
+    score = tmp_path / "score.abc"
+    score.write_text("X:1\nK:C\nCDEF|", encoding="utf-8")
+    with (
+        patch(
+            "sys.argv",
+            [
+                "generate.py",
+                "--model",
+                "ACE-Music/ACE-Music-V1-Flash",
+                "--caption",
+                "piano",
+                "--score-file",
+                str(score),
+                "--weight-bits",
+                "4",
+                "--loop-depth",
+                "3",
+            ],
+        ),
+        patch("mlx_audio.music.generate.generate_music") as generate,
+    ):
+        main()
+    assert generate.call_args.kwargs["score"] == score.read_text()
+    assert generate.call_args.kwargs["weight_bits"] == 4
+    assert generate.call_args.kwargs["loop_depth"] == 3

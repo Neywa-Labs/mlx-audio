@@ -3,6 +3,7 @@
 from __future__ import annotations
 
 import argparse
+import json
 from pathlib import Path
 from typing import Any, Optional, Union
 
@@ -23,11 +24,21 @@ def generate_music(
     seed: int = 0,
     output_path: Union[str, Path] = "music.wav",
     verbose: bool = True,
+    weight_bits: Optional[int] = None,
+    loop_depth: Optional[int] = None,
+    metadata_output: Optional[Union[str, Path]] = None,
     **kwargs: Any,
 ) -> Path:
     """Generate a song and write it to ``output_path``."""
+    load_options = {
+        key: value
+        for key, value in (("weight_bits", weight_bits), ("loop_depth", loop_depth))
+        if value is not None
+    }
     if isinstance(model, (str, Path)):
-        model = load_model(model)
+        model = load_model(model, **load_options)
+    elif load_options:
+        raise ValueError("Set weight_bits and loop_depth when loading the model")
 
     generate_kwargs = {"text": caption, "seed": seed, **kwargs}
     if lyrics is not None:
@@ -53,6 +64,12 @@ def generate_music(
     destination = Path(output_path).expanduser()
     destination.parent.mkdir(parents=True, exist_ok=True)
     audio_write(destination, audio, sample_rate)
+    if metadata_output is not None:
+        metadata_path = Path(metadata_output).expanduser()
+        metadata_path.parent.mkdir(parents=True, exist_ok=True)
+        metadata_path.write_text(
+            json.dumps(result.prompt, indent=2, ensure_ascii=False), encoding="utf-8"
+        )
     if verbose:
         print(f"Saved: {destination}")
     return destination
@@ -118,6 +135,33 @@ def configure_parser() -> argparse.ArgumentParser:
         action="store_true",
         help="Show generation progress output",
     )
+    parser.add_argument(
+        "--weight-bits",
+        type=int,
+        choices=(4, 8, 16),
+        default=None,
+        help="ACE Music LM and text-encoder precision (default: 8)",
+    )
+    parser.add_argument(
+        "--loop-depth",
+        type=int,
+        choices=(1, 2, 3),
+        default=None,
+        help="ACE Music recurrent visits (default: checkpoint setting)",
+    )
+    score = parser.add_mutually_exclusive_group()
+    score.add_argument(
+        "--generate-score",
+        action="store_true",
+        help="Generate an ABC score with ACE Music",
+    )
+    score.add_argument(
+        "--score-file", type=Path, help="Condition ACE Music on an ABC score file"
+    )
+    parser.add_argument("--language", help="ACE Music vocal language override")
+    parser.add_argument(
+        "--metadata-output", type=Path, help="Save generation metadata as JSON"
+    )
     return parser
 
 
@@ -129,6 +173,14 @@ def main() -> None:
         if args.lyrics_file is not None
         else args.lyrics
     )
+    options = {}
+    for key in ("weight_bits", "loop_depth", "language", "metadata_output"):
+        if getattr(args, key) is not None:
+            options[key] = getattr(args, key)
+    if args.generate_score:
+        options["generate_score"] = True
+    if args.score_file is not None:
+        options["score"] = args.score_file.read_text(encoding="utf-8")
     generate_music(
         caption=args.caption,
         lyrics=lyrics,
@@ -140,6 +192,7 @@ def main() -> None:
         verbose=args.verbose,
         cfg_scale=args.cfg_scale,
         negative_prompt=args.negative_prompt,
+        **options,
     )
 
 
