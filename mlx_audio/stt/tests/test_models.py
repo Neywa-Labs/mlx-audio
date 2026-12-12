@@ -1937,7 +1937,7 @@ class TestQwen3ASRModel(unittest.TestCase):
             "thinker.audio_tower.conv2d1.weight": mx.zeros((32, 3, 3, 1)),
             "thinker.model.embed_tokens.weight": mx.zeros((1000, 64)),
         }
-        sanitized = self.Qwen3ASRModel.sanitize(weights)
+        sanitized = self.Qwen3ASRModel(self.model_config).sanitize(weights)
 
         self.assertIn("audio_tower.conv2d1.weight", sanitized)
         self.assertIn("model.embed_tokens.weight", sanitized)
@@ -1948,7 +1948,7 @@ class TestQwen3ASRModel(unittest.TestCase):
         weights = {
             "thinker.audio_tower.conv2d1.weight": mx.zeros((32, 1, 3, 3)),
         }
-        sanitized = self.Qwen3ASRModel.sanitize(weights)
+        sanitized = self.Qwen3ASRModel(self.model_config).sanitize(weights)
 
         self.assertEqual(sanitized["audio_tower.conv2d1.weight"].shape, (32, 3, 3, 1))
 
@@ -1957,7 +1957,7 @@ class TestQwen3ASRModel(unittest.TestCase):
             "lm_head.weight": mx.zeros((1000, 64)),
             "thinker.model.norm.weight": mx.zeros((64,)),
         }
-        sanitized = self.Qwen3ASRModel.sanitize(weights)
+        sanitized = self.Qwen3ASRModel(self.model_config).sanitize(weights)
 
         self.assertNotIn("lm_head.weight", sanitized)
         self.assertIn("model.norm.weight", sanitized)
@@ -2033,67 +2033,17 @@ class TestQwen3ASRModel(unittest.TestCase):
 
         self.assertEqual(logits.shape, (1, 5, self.text_config.vocab_size))
 
-    def test_model_wrapper_is_forced_aligner_weights(self):
-        # Small lm_head output (with thinker prefix) = ForcedAligner
-        self.assertTrue(
-            self.Model._is_forced_aligner_weights(
-                {
-                    "thinker.lm_head.weight": mx.zeros((5000, 64)),
-                }
-            )
-        )
+    def test_model_wrapper_sanitize_uses_configured_head(self):
+        weights = {"thinker.lm_head.weight": mx.zeros((500, 64))}
 
-        # Small lm_head output (without prefix, converted models) = ForcedAligner
-        self.assertTrue(
-            self.Model._is_forced_aligner_weights(
-                {
-                    "lm_head.weight": mx.zeros((5000, 64)),
-                }
-            )
-        )
+        asr = self.Model(self.model_config)
+        self.assertNotIn("lm_head.weight", asr.sanitize(weights))
 
-        # Large lm_head output = ASR (vocab_size)
-        self.assertFalse(
-            self.Model._is_forced_aligner_weights(
-                {
-                    "thinker.lm_head.weight": mx.zeros((151936, 64)),
-                }
-            )
+        aligner = self.Model(self.aligner_config)
+        self.assertIs(
+            aligner.sanitize(weights)["lm_head.weight"],
+            weights["thinker.lm_head.weight"],
         )
-        self.assertFalse(
-            self.Model._is_forced_aligner_weights(
-                {
-                    "lm_head.weight": mx.zeros((151936, 64)),
-                }
-            )
-        )
-
-        # No lm_head = not aligner
-        self.assertFalse(
-            self.Model._is_forced_aligner_weights(
-                {
-                    "thinker.model.norm.weight": mx.zeros((64,)),
-                }
-            )
-        )
-
-    def test_model_wrapper_sanitize_uses_correct_method(self):
-        # For ASR weights (large lm_head)
-        asr_weights = {
-            "thinker.lm_head.weight": mx.zeros((151936, 64)),
-            "lm_head.weight": mx.zeros((151936, 64)),
-        }
-        sanitized = self.Model.sanitize(asr_weights)
-        # ASR sanitize should skip lm_head
-        self.assertNotIn("lm_head.weight", sanitized)
-
-        # For ForcedAligner weights (small lm_head)
-        aligner_weights = {
-            "thinker.lm_head.weight": mx.zeros((5000, 64)),
-        }
-        sanitized = self.Model.sanitize(aligner_weights)
-        # ForcedAligner sanitize should keep lm_head
-        self.assertIn("lm_head.weight", sanitized)
 
 
 if __name__ == "__main__":

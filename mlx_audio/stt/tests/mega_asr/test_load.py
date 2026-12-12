@@ -197,15 +197,19 @@ class TestWeightLoadingWiring:
         assert model._lora_active is False
 
     def test_sanitize_delegates_to_qwen3asr(self):
+        config = MegaASRConfig.from_dict(
+            {
+                "audio_config": {"encoder_layers": 0, "downsample_hidden_size": 8},
+                "text_config": {"num_hidden_layers": 0, "vocab_size": 64},
+            }
+        )
         raw = {
-            "thinker.audio_tower.layers.0.self_attn.q_proj.weight": mx.random.normal(
-                (2048, 1024)
-            ),
-            "lm_head.weight": mx.random.normal((151936, 2048)),
+            "thinker.model.embed_tokens.weight": mx.zeros((64, 2048)),
+            "lm_head.weight": mx.zeros((64, 2048)),
         }
-        out = Model.sanitize(raw)
+        out = Model(config).sanitize(raw)
         assert "lm_head.weight" not in out
-        assert "audio_tower.layers.0.self_attn.q_proj.weight" in out
+        assert "model.embed_tokens.weight" in out
 
     def test_model_quant_predicate_keeps_audio_tower_unquantized(self):
         cfg = MegaASRConfig(
