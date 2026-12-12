@@ -89,6 +89,16 @@ def test_ctc_alignment_requires_blank_between_repeated_labels():
         ctc_spans(logits[:2], [0, 0], blank=2)
 
 
+def test_ctc_split_matches_explicit_frame_repetition():
+    # The middle frame must cover both inner labels, leaving two steps per outer label.
+    logits = np.array(
+        [[9, 0, 0, 0, 0], [0, 8, 7, 0, 0], [0, 0, 0, 9, 0]], dtype=np.float32
+    )
+    labels = [0, 1, 2, 3]
+    expected = ctc_spans(np.repeat(logits, 2, axis=0), labels, blank=4)
+    assert ctc_spans(logits, labels, blank=4, split=2) == expected
+
+
 @pytest.fixture
 def byte_aligner():
     vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
