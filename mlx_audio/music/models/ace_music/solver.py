@@ -1,3 +1,4 @@
+# Copyright © 2026 Neywa Labs Inc.
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
 
 """Variable-step AB3 flow solver: one midpoint step, then AB2, then AB3."""

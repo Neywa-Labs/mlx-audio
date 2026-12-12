@@ -1,3 +1,5 @@
+# Copyright © 2026 Neywa Labs Inc.
+
 """Loop recurrence, cache isolation, conditioning and streaming seam regressions."""
 
 import json

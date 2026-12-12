@@ -1,3 +1,4 @@
+# Copyright © 2026 Neywa Labs Inc.
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
 
 """ACE Music's looped Qwen3.5 language model.

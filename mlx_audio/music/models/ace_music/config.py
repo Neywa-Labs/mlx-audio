@@ -1,3 +1,5 @@
+# Copyright © 2026 Neywa Labs Inc.
+
 """Checkpoint layout and loop configuration for ACE Music V1 Flash."""
 
 import json

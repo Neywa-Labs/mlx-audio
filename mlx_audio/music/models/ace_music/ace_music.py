@@ -1,3 +1,5 @@
+# Copyright © 2026 Neywa Labs Inc.
+
 """The looped LM → music tokens → DiT → audio decoder pipeline."""
 
 from __future__ import annotations

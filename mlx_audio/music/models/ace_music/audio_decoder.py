@@ -1,3 +1,4 @@
+# Copyright © 2026 Neywa Labs Inc.
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
 
 """Audio decoder on MLX: audio latents [frames, 128] at 25 Hz to stereo 48 kHz PCM.

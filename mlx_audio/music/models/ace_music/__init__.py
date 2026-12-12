@@ -1,3 +1,5 @@
+# Copyright © 2026 Neywa Labs Inc.
+
 """Native MLX text-to-music generation with ACE Music V1 Flash."""
 
 from .ace_music import Model, load_runtime_weights
