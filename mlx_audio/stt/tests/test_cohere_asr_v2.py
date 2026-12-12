@@ -89,22 +89,50 @@ def test_ctc_alignment_requires_blank_between_repeated_labels():
         ctc_spans(logits[:2], [0, 0], blank=2)
 
 
-@pytest.mark.parametrize("language", ["ja", "zh"])
-def test_word_timestamps_for_byte_fallback(language):
+@pytest.fixture
+def byte_aligner():
     vocab = {f"<0x{byte:02X}>": byte for byte in range(256)}
     tokenizer = Tokenizer(models.BPE(vocab, [], byte_fallback=True))
     tokenizer.decoder = decoders.ByteFallback()
-    aligner = WordAligner(tokenizer)
+    return WordAligner(tokenizer)
 
-    # One 80 ms CTC frame per byte, three bytes per character.
-    labels = [aligner.vocab[piece] for piece in tokenizer.encode("捨顺").tokens]
-    logits = np.full((6, len(aligner.vocab) + 1), -10.0)
-    logits[np.arange(6), labels] = 10.0
-    words = aligner.align("捨顺", language, logits, np.zeros((48, 2)), 48)
+
+@pytest.mark.parametrize("language", ["ja", "zh"])
+@pytest.mark.parametrize("frames, midpoint", [(6, 0.24), (3, 0.12)])
+def test_word_timestamps_for_byte_fallback(byte_aligner, language, frames, midpoint):
+    # Six byte labels exactly fill six frames, or three frames split in two.
+    logits = np.zeros((frames, len(byte_aligner.vocab) + 1))
+    length = frames * 8
+    words = byte_aligner.align("捨顺", language, logits, np.zeros((length, 2)), length)
     assert [(w["word"], w["start"], w["end"]) for w in words] == [
-        ("捨", 0.0, 0.24),
-        ("顺", 0.24, 0.48),
+        ("捨", 0.0, midpoint),
+        ("顺", midpoint, 2 * midpoint),
     ]
+
+
+def test_byte_fallback_needs_blank_between_repeated_bytes(byte_aligner):
+    # 𠀀 ends in two 0x80 bytes, so four labels need five CTC steps.
+    logits = np.zeros((4, len(byte_aligner.vocab) + 1))
+    scores = np.zeros((32, 2))
+    words = byte_aligner.align("𠀀", "zh", logits, scores, 32)
+    assert [w["word"] for w in words] == ["𠀀"]
+    with pytest.warns(UserWarning, match="Not enough"):
+        assert byte_aligner.align("𠀀", "zh", logits, scores, 16) == []
+
+
+def test_short_segment_keeps_ctc_times_when_boundaries_do_not_fit(byte_aligner):
+    # Four words cannot each last 60 ms in 230 ms.
+    logits = np.zeros((3, len(byte_aligner.vocab) + 1))
+    words = byte_aligner.align("捨abc", "ja", logits, np.zeros((23, 2)), 23, offset=1)
+    assert [(w["start"], w["end"]) for w in words] == [
+        (1.0, 1.12),
+        (1.12, 1.16),
+        (1.16, 1.2),
+        (1.2, 1.23),
+    ]
+    # The last word would start in padding at 200 ms.
+    with pytest.warns(UserWarning, match="padding"):
+        assert byte_aligner.align("捨abc", "ja", logits, np.zeros((20, 2)), 20) == []
 
 
 @pytest.mark.parametrize("boundary_layer", [18, 24])
