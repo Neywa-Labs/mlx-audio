@@ -16,13 +16,6 @@ This file acknowledges the original authors and contributors of models ported to
 - **License**: [Fish Audio Community License](https://huggingface.co/fishaudio/drama-3/blob/main/LICENSE)
 - **MLX Port**: Daniel Sticker ([@stickerdaniel](https://github.com/stickerdaniel))
 
-## ACE Music V1 Flash (Music Generation)
-
-- **Original**: [ACE-Music/ACE-Music-V1-Flash](https://github.com/ACE-Music/ACE-Music-V1-Flash)
-- **Copyright**: ACE Music contributors
-- **License**: Apache-2.0 (adapted inference code); ACE Music V1 Flash Community License (weights)
-- **MLX Port**: Native looped LM, diffusion transformer, and spectral decoder; upstream notices retained in the model package
-
 ## MiniMax Music 3 (Song Generation)
 
 - **Original**: [MiniMaxAI/MiniMax-Music3](https://huggingface.co/MiniMaxAI/MiniMax-Music3)
