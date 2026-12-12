@@ -690,6 +690,12 @@ class Model(nn.Module):
             if trim_audio_samples < len(audio):
                 audio = audio[trim_audio_samples:]
 
+        # Include the lazy VAE decode and cache cleanup in the generation time.
+        # Callers that only consume the first result may never resume the generator.
+        mx.eval(audio)
+        del lm_cache, res_cache, pred_feat_seq, all_feats, all_feats_flat
+        mx.clear_cache()
+
         end_time = time.perf_counter()
         elapsed_time = end_time - start_time
 
@@ -702,13 +708,6 @@ class Model(nn.Module):
         duration_secs = int(audio_duration_seconds % 60)
         duration_ms = int((audio_duration_seconds % 1) * 1000)
         duration_str = f"{int(audio_duration_seconds // 3600):02d}:{duration_mins:02d}:{duration_secs:02d}.{duration_ms:03d}"
-
-        # Free the generation state and the MLX buffer cache before returning
-        # the audio. Library callers that keep the model loaded otherwise
-        # keep a few GB of cache per call.
-        mx.eval(audio)
-        del lm_cache, res_cache, pred_feat_seq, all_feats, all_feats_flat
-        mx.clear_cache()
 
         yield GenerationResult(
             audio=audio,

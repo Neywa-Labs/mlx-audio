@@ -9257,7 +9257,7 @@ def _tiny_voxcpm2_args():
         num_attention_heads=4,
         num_key_value_heads=2,
         intermediate_size=128,
-        vocab_size=100,
+        vocab_size=128,  # Include the audio special tokens (101–104).
         use_mup=False,
         scale_emb=12,
         scale_depth=1.4,
@@ -9769,16 +9769,22 @@ class TestVoxCPM2Model(unittest.TestCase):
             calls.append(("eval", args))
             return real_eval(*args)
 
+        def clear_and_record():
+            calls.append(("clear_cache", ()))
+            clock.perf_counter.return_value = 2.0
+
         with (
+            patch("mlx_audio.tts.models.voxcpm2.voxcpm2.time") as clock,
             patch(
                 "mlx_audio.tts.models.voxcpm2.voxcpm2.mx.eval",
                 side_effect=eval_and_record,
             ),
             patch(
                 "mlx_audio.tts.models.voxcpm2.voxcpm2.mx.clear_cache",
-                side_effect=lambda: calls.append(("clear_cache", ())),
+                side_effect=clear_and_record,
             ) as mock_clear_cache,
         ):
+            clock.perf_counter.return_value = 0.0
             gen = model.generate(text="Hello", max_tokens=2, min_tokens=0)
             result = next(gen)
             # Cleared before the result is returned, so a caller that stops
@@ -9788,6 +9794,10 @@ class TestVoxCPM2Model(unittest.TestCase):
 
         mock_clear_cache.assert_called_once_with()
         self.assertGreater(result.samples, 0)
+        self.assertEqual(result.processing_time_seconds, 2.0)
+        self.assertAlmostEqual(
+            result.real_time_factor, result.samples / result.sample_rate / 2.0
+        )
         # The audio is computed before the clear; otherwise its decode buffers
         # would land in the cache afterwards.
         names = [name for name, _ in calls]
