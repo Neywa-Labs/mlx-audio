@@ -17,11 +17,7 @@ from .config import ModelConfig
 from .duration import build_duration_features
 from .model import IrodoriDiT
 from .sampling import sample_euler_cfg, sample_euler_meanflow
-from .sampling_v5 import (
-    CfgGuidanceV5,
-    sample_euler_meanflow_v5,
-    sample_euler_rf_cfg_v5,
-)
+from .sampling_v5 import CfgGuidanceV5, sample_euler_meanflow_v5, sample_euler_rf_cfg_v5
 from .text import (
     encode_text,
     encode_text_exact,
