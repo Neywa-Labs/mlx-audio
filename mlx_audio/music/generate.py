@@ -24,17 +24,15 @@ def generate_music(
     seed: int = 0,
     output_path: Union[str, Path] = "music.wav",
     verbose: bool = True,
-    weight_bits: Optional[int] = None,
-    loop_depth: Optional[int] = None,
-    metadata_output: Optional[Union[str, Path]] = None,
     **kwargs: Any,
 ) -> Path:
     """Generate a song and write it to ``output_path``."""
-    load_options = {
-        key: value
-        for key, value in (("weight_bits", weight_bits), ("loop_depth", loop_depth))
-        if value is not None
-    }
+    metadata_output = kwargs.pop("metadata_output", None)
+    load_options = {}
+    for key in ("weight_bits", "loop_depth"):
+        value = kwargs.pop(key, None)
+        if value is not None:
+            load_options[key] = value
     if isinstance(model, (str, Path)):
         model = load_model(model, **load_options)
     elif load_options:

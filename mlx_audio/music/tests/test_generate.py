@@ -90,7 +90,10 @@ def test_generate_music_joins_results_and_writes_audio(mock_write, tmp_path) -> 
     )
 
 
-def test_generate_music_omits_lyrics_and_steps_when_unset(tmp_path) -> None:
+@pytest.mark.parametrize(
+    "options", [{}, {"weight_bits": None, "loop_depth": None, "metadata_output": None}]
+)
+def test_generate_music_omits_lyrics_and_steps_when_unset(tmp_path, options) -> None:
     model = MagicMock()
     model.generate.return_value = [
         SimpleNamespace(audio=mx.zeros((4, 2)), sample_rate=44_100)
@@ -102,6 +105,7 @@ def test_generate_music_omits_lyrics_and_steps_when_unset(tmp_path) -> None:
         model=model,
         output_path=tmp_path / "rain.wav",
         verbose=False,
+        **options,
     )
 
     model.generate.assert_called_once_with(text="rain on a tin roof", seed=0)
