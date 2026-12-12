@@ -1,5 +1,4 @@
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
-# See NOTICE in this directory.
 
 """Stride-1 2-D convolution on the Apple GPU tensor matmul primitive (M5 and later).
 

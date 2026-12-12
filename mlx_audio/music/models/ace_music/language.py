@@ -1,5 +1,4 @@
 # Adapted from ACE-Music/ACE-Music-V1-Flash (Apache-2.0).
-# See NOTICE in this directory.
 
 """ACE Music's looped Qwen3.5 language model.
 
