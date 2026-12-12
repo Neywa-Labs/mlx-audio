@@ -4,6 +4,8 @@ import json
 import math
 import re
 import unicodedata
+import warnings
+from itertools import pairwise
 
 import numpy as np
 
@@ -13,15 +15,15 @@ BYTE_FALLBACK_PIECE = re.compile(r"<0x[0-9A-Fa-f]{2}>")
 CTC_UNKNOWN_PIECE = "<unk>"
 
 
-def ctc_spans(logits, labels, blank):
-    """Viterbi CTC forced alignment, returning one frame span per target label."""
+def ctc_spans(logits, labels, blank, *, split=1):
+    """Viterbi CTC alignment with each logit frame scored over `split` steps."""
     if not labels:
         return []
     if not len(logits):
         raise ValueError("Not enough audio frames for the transcript's CTC labels")
     targets = np.full(2 * len(labels) + 1, blank, dtype=np.int32)
     targets[1::2] = labels
-    frames, states = len(logits), len(targets)
+    frames, states = len(logits) * split, len(targets)
     previous = np.full(states, -np.inf)
     previous[0] = logits[0, blank]
     previous[1] = logits[0, labels[0]]
@@ -35,7 +37,7 @@ def ctc_spans(logits, labels, blank):
         options = np.stack((previous, one, two))
         best = np.argmax(options, axis=0)
         back[frame] = best
-        previous = options[best, np.arange(states)] + logits[frame, targets]
+        previous = options[best, np.arange(states)] + logits[frame // split, targets]
     state = states - 1 if previous[-1] >= previous[-2] else states - 2
     if not np.isfinite(previous[state]):
         raise ValueError("Not enough audio frames for the transcript's CTC labels")
@@ -94,18 +96,37 @@ class WordAligner:
             return []
         if logits.shape[-1] != len(self.vocab) + 1:
             raise ValueError("Tokenizer and word timestamp vocabulary do not match")
-        spans = iter(ctc_spans(logits[: (length + 7) // 8], labels, len(self.vocab)))
+        logits = logits[: (length + 7) // 8]
+        # CTC needs a blank between adjacent equal labels. For fast speech,
+        # try two steps per frame without duplicating the full logits array.
+        required = len(labels) + sum(a == b for a, b in pairwise(labels))
+        if required > 2 * len(logits):
+            warnings.warn(
+                f"Not enough CTC frames for word timestamps at {offset:.2f}s",
+                stacklevel=2,
+            )
+            return []
+        split = 2 if required > len(logits) else 1
+        step = 8 // split
+        spans = iter(ctc_spans(logits, labels, len(self.vocab), split=split))
         anchors = []
         for _, word_labels in row_words:
             word_spans = [next(spans) for _ in word_labels]
-            anchors.append((word_spans[0][0] * 8, word_spans[-1][1] * 8))
+            anchors.append((word_spans[0][0] * step, word_spans[-1][1] * step))
         scores = -np.logaddexp(0.0, -boundary_logits[:length].astype(np.float64))
         scores = np.concatenate((scores, scores[-1:]))
         boundaries = _place_word_boundaries(
             scores[:, 0], scores[:, 1], anchors, 48, 0.05, 6
         )
         if boundaries is None:
-            raise ValueError("No feasible word boundary alignment for this transcript")
+            # Keep the CTC times if the minimum word durations do not fit.
+            if anchors[-1][0] >= length:
+                warnings.warn(
+                    f"Last word starts in padding for segment at {offset:.2f}s",
+                    stacklevel=2,
+                )
+                return []
+            boundaries = [(start, min(end, length)) for start, end in anchors]
         return [
             {
                 "word": word,
@@ -163,12 +184,18 @@ def _normalize_ctc_piece(piece: str) -> str:
 
 
 def _group_word_pieces(pieces: list[str], language: str) -> list[list[str]]:
-    """Tokenizer pieces grouped into words (a word starts with "▁"); in Chinese and Japanese, one piece each."""
-    if language in _NO_SPACE_LANGS:
-        return [[piece] for piece in pieces]
+    """Group by word starts, or by decoded piece in Chinese and Japanese."""
+    no_space = language in _NO_SPACE_LANGS
     words = []
     for piece in pieces:
-        if words and not piece.startswith(SPM_WORD_START):
+        if no_space:
+            # UTF-8 continuation bytes belong to the same character as the lead byte.
+            continuation = BYTE_FALLBACK_PIECE.fullmatch(piece) and (
+                0x80 <= int(piece[3:5], 16) < 0xC0
+            )
+        else:
+            continuation = not piece.startswith(SPM_WORD_START)
+        if words and continuation:
             words[-1].append(piece)
         else:
             words.append([piece])
