@@ -399,11 +399,12 @@ def test_remote_loading_selects_only_native_weights(tmp_path):
         ) as download,
         patch("mlx_audio.music.utils.base_load_model") as base,
     ):
-        load("renamed/Flash", weight_bits=8, revision="pinned")
+        load("renamed/Flash", weight_bits=8, loop_depth=3, revision="pinned")
     assert download.call_args_list[0].kwargs["allow_patterns"] == ["config.json"]
     assert download.call_args_list[1].kwargs["allow_patterns"] == DOWNLOAD_PATTERNS
     assert download.call_args_list[1].kwargs["revision"] == "pinned"
-    assert base.call_args.kwargs["config_overrides"] == {"weight_bits": 8}
+    assert base.call_args.kwargs["weight_bits"] == 8
+    assert base.call_args.kwargs["loop_depth"] == 3
 
 
 def test_generation_returns_standard_contiguous_chunks_and_cancels():

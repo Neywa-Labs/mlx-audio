@@ -374,7 +374,6 @@ def base_load_model(
     model_remapping: dict,
     lazy: bool = False,
     strict: bool = False,
-    config_overrides: Optional[dict] = None,
     **kwargs,
 ) -> nn.Module:
     """
@@ -387,8 +386,7 @@ def base_load_model(
         lazy: If False, evaluate model parameters immediately.
         strict: If True, raise an error if any weights are missing. If False,
             log a warning naming any parameters that were left unloaded.
-        config_overrides: Runtime configuration values applied before construction.
-        **kwargs: Additional keyword arguments (revision, force_download).
+        **kwargs: Download options and overrides for declared ModelConfig fields.
 
     Returns:
         nn.Module: The loaded and initialized model.
@@ -463,15 +461,18 @@ def base_load_model(
                 model_remapping=model_remapping,
             )
 
-    if config_overrides:
-        config.update(config_overrides)
+    config_class = getattr(model_class, "ModelConfig", None)
+    if dataclasses.is_dataclass(config_class):
+        config.update(
+            (field.name, kwargs[field.name])
+            for field in dataclasses.fields(config_class)
+            if field.init and field.name in kwargs
+        )
     config["model_path"] = str(model_path)
 
     # Get model config from model class if it exists, otherwise use the config
     model_config = (
-        model_class.ModelConfig.from_dict(config)
-        if hasattr(model_class, "ModelConfig")
-        else config
+        config_class.from_dict(config) if config_class is not None else config
     )
     model = model_class.Model(model_config)
 

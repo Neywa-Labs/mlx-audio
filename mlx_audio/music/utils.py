@@ -45,11 +45,6 @@ def load_model(
         from .models.ace_music.config import DOWNLOAD_PATTERNS
 
         kwargs.setdefault("allow_patterns", DOWNLOAD_PATTERNS)
-        overrides = dict(kwargs.pop("config_overrides", {}) or {})
-        for key in ("weight_bits", "loop_depth"):
-            if key in kwargs:
-                overrides[key] = kwargs.pop(key)
-        kwargs["config_overrides"] = overrides
     model_path = get_model_path(
         str(model_path),
         revision=revision,
