@@ -4757,36 +4757,26 @@ class TestIrodoriNormalizeText(unittest.TestCase):
 
     def test_matches_upstream_reference(self):
         """Differential check against Irodori-TTS/irodori_tts/text_normalization.py."""
-        import importlib.util
-        import os
-
-        root = os.environ.get("IRODORI_TTS_UPSTREAM")
-        candidates = [root] if root else []
-        candidates.append(os.path.expanduser("~/ghq/github.com/Aratako/Irodori-TTS"))
-        upstream = next(
-            (
-                path
-                for path in (
-                    os.path.join(c, "irodori_tts", "text_normalization.py")
-                    for c in candidates
-                )
-                if os.path.isfile(path)
-            ),
-            None,
+        from mlx_audio.tts.tests.irodori_upstream import (
+            load_upstream_normalization,
+            upstream_normalization_version,
         )
-        if upstream is None:
+
+        module = load_upstream_normalization()
+        if module is None:
             self.skipTest(
                 "upstream Irodori-TTS checkout not available "
                 "(set IRODORI_TTS_UPSTREAM to its root)"
             )
-
-        from mlx_audio.tts.models.irodori_tts.text import normalize_text
-
-        spec = importlib.util.spec_from_file_location("_up_tn", upstream)
-        module = importlib.util.module_from_spec(spec)
-        spec.loader.exec_module(module)
+        if upstream_normalization_version(module) != 4:
+            # A checkout only ships the normalisation of its own version, so
+            # v1-v4 has nothing to compare against once it has moved to v5.
+            # test_irodori_v5.py runs the same check for normalize_text_v5.
+            self.skipTest("upstream checkout ships v5 normalisation, not v1-v4")
 
         import random
+
+        from mlx_audio.tts.models.irodori_tts.text import normalize_text
 
         alphabet = "あいうテスト。、！？…・「」（）ＡＢ12ｱｲ　 ~〜㈱Ⅲ()[]n\t♥●"
         random.seed(0)
