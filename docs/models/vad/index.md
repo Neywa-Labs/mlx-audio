@@ -9,6 +9,7 @@ MLX Audio provides voice activity detection and speaker diarization models for i
 | Model | Provider | Use Case | Speakers | Streaming | Repo |
 |-------|----------|----------|----------|-----------|------|
 | [**Silero VAD**](#silero-vad) | Silero | Voice activity detection | -- | Yes | [mlx-community/silero-vad](https://huggingface.co/mlx-community/silero-vad) |
+| [**FireRed Stream-VAD**](fireredvad.md) | FireRedTeam | Voice activity detection | -- | Yes | [FireRedTeam/FireRedVAD](https://huggingface.co/FireRedTeam/FireRedVAD) (conversion required) |
 | [**Sortformer v1**](#sortformer-v1) | NVIDIA | Speaker diarization | Up to 4 | Basic | [mlx-community/diar_sortformer_4spk-v1-fp16](https://huggingface.co/mlx-community/diar_sortformer_4spk-v1-fp16) |
 | [**Sortformer v2.1**](#sortformer-v21) | NVIDIA | Streaming speaker diarization | Up to 4 | AOSC | [mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16](https://huggingface.co/mlx-community/diar_streaming_sortformer_4spk-v2.1-fp16) |
 | [**Smart Turn**](#smart-turn) | Pipecat AI | Turn endpoint detection | -- | -- | [mlx-community/smart-turn-v3](https://huggingface.co/mlx-community/smart-turn-v3) |
