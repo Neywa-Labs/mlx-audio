@@ -26,6 +26,51 @@ checkpoint directory can also be passed to `load`.
 
 ## Python Usage
 
+### NVIDIA CUDA on Linux
+
+Parakeet can also run natively through MLX's CUDA backend. Install the backend
+matching your driver/toolkit in a clean environment, followed by MLX Audio:
+
+```bash
+python -m pip install 'mlx[cuda13]' 'mlx-audio[stt]'
+```
+
+Use `mlx[cuda12]` instead for a compatible CUDA 12 installation. The normal MLX
+package alone does not install a CUDA backend. Check the
+[MLX installation requirements](https://ml-explore.github.io/mlx/build/html/install.html#cuda)
+for supported drivers and GPUs.
+
+```python
+import mlx.core as mx
+from mlx_audio.stt import load
+
+if not mx.is_available(mx.gpu) or mx.metal.is_available():
+    raise RuntimeError("This example requires the MLX CUDA backend")
+mx.set_default_device(mx.gpu)
+model = load("nvidia/parakeet-tdt-0.6b-v3")
+print(model.generate("speech.wav").text)
+```
+
+This uses the existing native MLX encoder and TDT decoder, not PyTorch or
+TensorRT inference. The dense public TDT v3 checkpoint was smoke-tested on an
+RTX PRO 5000 Blackwell with MLX 0.32.5/CUDA 13. This does not establish support
+for every checkpoint, CUDA GPU, or quantization format.
+
+For source-tree numerical tests on CUDA, disable NVIDIA TF32 math in the test
+process before importing MLX. Otherwise strict FP32 convolution comparisons can
+differ from the quantized-linear reference because of TF32 rounding:
+
+```bash
+NVIDIA_TF32_OVERRIDE=0 python -m pytest -q \
+  mlx_audio/stt/tests/test_parakeet_redux.py \
+  mlx_audio/stt/tests/test_parakeet_stream_delta.py
+```
+
+This test-only setting is not required for normal transcription. The suite
+includes CPU/CUDA encoder and complete decoding parity checks for dense weights.
+
+### Standard Usage
+
 ```python
 from mlx_audio.stt import load
 

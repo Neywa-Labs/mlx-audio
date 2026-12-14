@@ -173,6 +173,47 @@ def dense_checkpoint(checkpoint):
     return source, config, weights
 
 
+@pytest.mark.skipif(
+    not mx.is_available(mx.gpu) or mx.metal.is_available(),
+    reason="requires the MLX CUDA backend",
+)
+@pytest.mark.parametrize("batch,frames", [(1, 31), (3, 57)])
+def test_dense_cuda_matches_cpu(dense_checkpoint, batch, frames):
+    """CUDA must preserve encoder shapes and complete per-row TDT output."""
+    path, _, _ = dense_checkpoint
+    features = (
+        np.random.default_rng(19).normal(size=(batch, frames, 8)).astype(np.float32)
+    )
+    outputs = []
+    for device in (mx.cpu, mx.gpu):
+        with mx.stream(device):
+            model = load(path, strict=True)
+            encoded, lengths = model.encoder(mx.array(features))
+            mx.eval(encoded, lengths)
+            results = model.decode(mx.array(features))
+            outputs.append(
+                (
+                    np.array(encoded),
+                    np.array(lengths),
+                    [result.text for result in results],
+                    [
+                        [
+                            (token.id, token.start, token.duration)
+                            for sentence in result.sentences
+                            for token in sentence.tokens
+                        ]
+                        for result in results
+                    ],
+                )
+            )
+    cpu, cuda = outputs
+    assert np.isfinite(cuda[0]).all()
+    np.testing.assert_allclose(cuda[0], cpu[0], rtol=2e-3, atol=2e-3)
+    np.testing.assert_array_equal(cuda[1], cpu[1])
+    assert cuda[2] == cpu[2]
+    assert cuda[3] == cpu[3]
+
+
 @pytest.mark.parametrize("width", [128, 256, 1024, 4096])
 def test_lossless_repacking_and_matmul(width):
     rng = np.random.default_rng(width)
