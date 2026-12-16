@@ -7,6 +7,7 @@ import mlx.nn as nn
 import numpy as np
 
 from mlx_audio.lm.generate import generate_step
+from mlx_audio.lm.models.cache import BatchKVCache
 from mlx_audio.lm.sample_utils import apply_top_p, make_logits_processors, make_sampler
 from mlx_audio.stt.models.base import STTOutput
 from mlx_audio.stt.models.qwen3_asr.config import TextConfig
@@ -377,6 +378,46 @@ class TestBatchedRowsMatchSingleRows(unittest.TestCase):
         self.assertEqual(gen_tokens, [tokens[0] for _, tokens, _ in alone])
         self.assertEqual(prompt_tokens, lengths)
         self.assertTrue(any(texts), "the tiny model should emit some tokens")
+
+    def test_prefill_allocates_the_cache_once(self):
+        # A cache grown piece by piece leaves each outgrown buffer in MLX's
+        # buffer cache.
+        model = _make_tiny_text_model()
+        chunks = [
+            (np.full(n, row, dtype=np.float32), 0.0) for row, n in enumerate([40, 23])
+        ]
+        update = BatchKVCache.update_and_fetch
+        caches = {}
+        prefill_sizes = []
+
+        def record(cache, keys, values):
+            result = update(cache, keys, values)
+            caches[id(cache)] = cache
+            if keys.shape[2] > 1:
+                prefill_sizes.append(cache.keys.shape[2])
+            return result
+
+        with (
+            patch.object(BatchKVCache, "step", 16),
+            patch.object(BatchKVCache, "update_and_fetch", record),
+        ):
+            texts, _, _, _ = model._generate_chunks_batched(
+                chunks,
+                max_tokens=12,
+                sampler=make_sampler(temp=0),
+                logits_processors=None,
+                language="en",
+                system_prompt=None,
+                batch_size=2,
+                verbose=False,
+                prefill_step_size=8,
+            )
+            decode_steps = {cache.step for cache in caches.values()}
+
+        # 40 positions round up to 48; decode grows in the usual steps again.
+        self.assertEqual(set(prefill_sizes), {48})
+        self.assertEqual(decode_steps, {16})
+        self.assertEqual(texts, self.decode(model, chunks, 2)[0])
 
     def test_finished_rows_leave_the_batch(self):
         model = _make_minimal_model()

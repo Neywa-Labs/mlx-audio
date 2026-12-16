@@ -1285,6 +1285,11 @@ class Qwen3ASRModel(nn.Module):
             embeds.append(self._build_inputs_embeds(input_ids, audio_features)[0])
             if histories is not None:
                 histories.append(input_ids[0])
+            # Encode one row at a time and release the encoder's buffers
+            # before the next, as the single-row path does.
+            mx.eval(embeds[-1])
+            del features, feature_mask, audio_features
+            mx.clear_cache()
 
         lengths = [int(e.shape[0]) for e in embeds]
         width = max(lengths)
@@ -1297,6 +1302,12 @@ class Qwen3ASRModel(nn.Module):
             BatchKVCache(left_padding)
             for _ in range(self.config.text_config.num_hidden_layers)
         ]
+        # Allocate the whole prompt at once. Grown step by step, the cache
+        # leaves each outgrown buffer in MLX's buffer cache, which reaches
+        # tens of GB for long prompts in a batch.
+        decode_step = BatchKVCache.step
+        for c in cache:
+            c.step = -(-width // decode_step) * decode_step
 
         # Prefill in steps to bound activation memory, then run the last
         # position alone, as generate_step does; only it goes through the
@@ -1306,6 +1317,8 @@ class Qwen3ASRModel(nn.Module):
             self.model(inputs_embeds=x[:, start:end], cache=cache)
             mx.eval([c.state for c in cache])
         hidden = self.model(inputs_embeds=x[:, -1:], cache=cache)
+        for c in cache:
+            c.step = decode_step
         logits = (
             self.lm_head(hidden)
             if self.lm_head is not None
@@ -1331,7 +1344,7 @@ class Qwen3ASRModel(nn.Module):
         out_ids = [[] for _ in audios]
         y = next_token(logits)
         mx.async_eval(y)
-        for _ in range(max_tokens):
+        for step in range(max_tokens):
             if histories is not None:
                 histories = [
                     mx.concatenate([tokens, y[i : i + 1]])
@@ -1363,6 +1376,9 @@ class Qwen3ASRModel(nn.Module):
                 if histories is not None:
                     histories = [histories[i] for i in keep]
             y = next_y
+            if step % 256 == 0:
+                # Release outgrown cache buffers, as generate_step does.
+                mx.clear_cache()
 
         return out_ids, lengths
 
