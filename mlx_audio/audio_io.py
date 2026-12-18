@@ -334,8 +334,14 @@ def _decode_miniaudio_resampled(
             yield chunk
 
     try:
+        chunks = normalized_chunks()
+        if input_num_frames <= 0:
+            # Some streams (e.g. FLAC with total_samples == 0) do not report a
+            # length, so count the frames while decoding.
+            chunks = list(chunks)
+            input_num_frames = sum(chunk.shape[0] for chunk in chunks)
         return resample_audio_chunks(
-            normalized_chunks(),
+            chunks,
             input_sample_rate,
             output_sample_rate,
             input_num_frames,

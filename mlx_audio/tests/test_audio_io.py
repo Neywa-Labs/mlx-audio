@@ -237,6 +237,28 @@ class TestAudioIOFormats:
         assert rate == 16000
         np.testing.assert_array_equal(requested, native)
 
+    @pytest.mark.parametrize("use_buffer", [False, True])
+    def test_flac_unknown_length_resamples(self, tmp_path, use_buffer):
+        """FLAC written to a buffer has total_samples == 0 and still resamples."""
+        source_rate, target_rate = 8000, 16000
+        t = np.arange(source_rate) / source_rate
+        tone = (0.5 * np.sin(2 * np.pi * 440 * t)).astype(np.float32)
+        buffer = io.BytesIO()
+        write(buffer, tone, source_rate, format="flac")
+        source = buffer
+        if not use_buffer:
+            source = tmp_path / "unknown_length.flac"
+            source.write_bytes(buffer.getvalue())
+        native, _ = read(source, dtype="float32")
+        actual, rate = read(source, dtype="float32", sample_rate=target_rate)
+        assert rate == target_rate
+        assert actual.shape == (2 * source_rate,)
+        capped, _ = read(
+            source, dtype="float32", sample_rate=target_rate, duration=0.25
+        )
+        assert capped.shape == (round(0.25 * target_rate),)
+        np.testing.assert_allclose(actual[::2][100:-100], native[100:-100], atol=0.01)
+
     def test_stt_load_audio_rejects_alias(self, tmp_path):
         """Protect the public STT loader path reported in issue #870."""
         from mlx_audio.stt.utils import load_audio
