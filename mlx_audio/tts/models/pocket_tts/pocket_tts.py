@@ -3,6 +3,7 @@ from __future__ import annotations
 import math
 import os
 import time
+from functools import lru_cache
 from pathlib import Path
 from typing import Any, Iterable, Optional, Union
 
@@ -10,7 +11,7 @@ import mlx.core as mx
 import mlx.nn as nn
 
 from mlx_audio.codec.models.mimi.modules.conv import ConvTranspose1d
-from mlx_audio.tts.models.base import GenerationResult
+from mlx_audio.tts.models.base import BatchGenerationResult, GenerationResult
 from mlx_audio.utils import load_audio, load_weights
 
 from .conditioners import (
@@ -26,6 +27,14 @@ from .utils import PREDEFINED_VOICES, download_if_necessary, load_predefined_voi
 from .weights import map_weights
 
 DEFAULT_AUDIO_PROMPT = "alba"
+_BLOCK_FRAMES = 28
+
+
+@lru_cache(maxsize=32)
+def _voice_paths(model_path):
+    # Reuse only the paths. Files can be added or replaced between requests.
+    root = Path(model_path)
+    return (root / "voices", root / "embeddings"), root / "default-voice.safetensors"
 
 
 class Model(nn.Module):
@@ -72,6 +81,8 @@ class Model(nn.Module):
         # Materialize this on its owning stream before an audio worker uses it.
         mx.eval(self._empty_conditioning)
         self._validate_sampling()
+        self._compiled_block = None
+        self._phonon_warmup = None
 
         if (
             config.fuser.get("cross")
@@ -127,7 +138,30 @@ class Model(nn.Module):
         ):
             raise ValueError("noise_clamp must be finite and >= 0.")
 
+    def _can_accelerate(self):
+        return (
+            (
+                self.flow_lm.voice_name is not None
+                or self.flow_lm.flow_type == "drifting"
+            )
+            and self.lsd_decode_steps == 1
+            and self.noise_clamp is None
+            and mx.metal.is_available()
+            and mx.default_device() == mx.gpu
+        )
+
+    def _prepare_for_inference(self, *, eager=True):
+        if self._phonon_warmup is None and self._can_accelerate():
+            from .phonon import Warmup
+
+            self._phonon_warmup = Warmup(self, _BLOCK_FRAMES, eager=eager)
+
     def load_weights(self, weights, strict: bool = True):
+        self._compiled_block = None
+        # A running worker owns its old weights. Discard its result on reload.
+        if self._phonon_warmup is not None:
+            self._phonon_warmup.cancel()
+            self._phonon_warmup = None
         m = super().load_weights(weights, strict=strict)
 
         def _filter_fn(module, name, _):
@@ -210,6 +244,14 @@ class Model(nn.Module):
     def get_state_for_audio_prompt(self, audio_conditioning: mx.array | Path | str):
         if self.flow_lm.voice_name is not None:
             return self.init_state(voice=audio_conditioning)
+        prompt = self._load_audio_prompt(audio_conditioning)
+        model_state = self.init_state()
+        if prompt.shape[1]:
+            self._run_flow_lm(model_state=model_state, audio_conditioning=prompt)
+        self._slice_flow_cache(model_state, prompt.shape[1])
+        return model_state
+
+    def _load_audio_prompt(self, audio_conditioning):
         if (
             isinstance(audio_conditioning, str)
             and audio_conditioning in PREDEFINED_VOICES
@@ -256,11 +298,7 @@ class Model(nn.Module):
             raise ValueError(
                 f"Voice embedding must have shape [1, T, {self.flow_lm.dim}], got {prompt.shape}."
             )
-        model_state = self.init_state()
-        if prompt.shape[1]:
-            self._run_flow_lm(model_state=model_state, audio_conditioning=prompt)
-        self._slice_flow_cache(model_state, prompt.shape[1])
-        return model_state
+        return prompt
 
     def generate_audio(
         self,
@@ -314,35 +352,123 @@ class Model(nn.Module):
                 frames_after_eos=chunk_frames_after_eos,
             )
 
+    def _prepare_text_tokens(self, text: str) -> TokenizedText:
+        conditioner = self.flow_lm.conditioner
+        prepared = conditioner.prepare(text)
+        # With a built-in voice and no audio prefix, very short text can
+        # lose its initial consonants. Supply extra context only to the
+        # tokenizer, leaving the original chunk and its frame budget intact.
+        if self.flow_lm.voice_name is None or prepared.tokens.shape[1] >= 4:
+            return prepared
+        if not text or text[-1] not in ".!?" or not text.isascii():
+            return prepared
+        words = text[:-1].split(" ")
+        if len(words) > 2 or any(
+            not word.isalpha() or (len(word) > 1 and word.isupper()) for word in words
+        ):
+            return prepared
+
+        # Quoting a lone word splits it into smaller pieces. In a pair,
+        # retain the first word's space marker so both words stay intact.
+        if len(words) == 1:
+            return conditioner.prepare(f'"{words[0]}"{text[-1]}')
+        return conditioner.prepare(f'" {words[0]}" {words[1]}{text[-1]}')
+
     def _generate_audio_stream_short_text(
         self, model_state: dict[str, Any], text_to_generate: str, frames_after_eos: int
     ) -> Iterable[mx.array]:
-        self.mimi.reset_state()
-        self._expand_flow_cache(model_state, sequence_length=1000)
         gen_len_sec = len(text_to_generate.split()) * 1 + 2.0
         max_gen_len = int(gen_len_sec * self.mimi.frame_rate)
 
-        prepared = self.flow_lm.conditioner.prepare(text_to_generate)
+        prepared = self._prepare_text_tokens(text_to_generate)
+        pipeline = model_state.get("_pipeline")
+        if (
+            pipeline is not None
+            and 0 < prepared.tokens.shape[1] <= 256
+            and max_gen_len <= 1024
+            and isinstance(frames_after_eos, int)
+            and 0 <= frames_after_eos <= 1024
+        ):
+            yield from pipeline.generate(
+                self,
+                model_state.get("voice_embedding"),
+                prepared,
+                max_gen_len,
+                frames_after_eos,
+                model_state.get("_speaker_prefix", ()),
+            )
+            return
+
+        self.mimi.reset_state()
         self._run_flow_lm(model_state=model_state, text_tokens=prepared.tokens)
 
-        backbone_input = mx.full(
-            (1, 1, self.flow_lm.ldim), float("NaN"), dtype=mx.float32
-        )
-        eos_step = None
-        for step in range(max_gen_len):
-            next_latent, is_eos = self._run_flow_lm(
-                model_state=model_state, backbone_input_latents=backbone_input
-            )
-            if eos_step is None and bool(is_eos.item()):
-                eos_step = step
-            if eos_step is not None and step >= eos_step + frames_after_eos:
-                break
+        # The first frame always runs alone. Reuse its compiled graph if
+        # the remaining budget cannot fill even one full block.
+        block_frames = _BLOCK_FRAMES if max_gen_len > _BLOCK_FRAMES else 1
 
-            decoding_input = next_latent * self.flow_lm.emb_std + self.flow_lm.emb_mean
-            quantized = self.mimi.quantizer(decoding_input.transpose(0, 2, 1))
-            audio_chunk = self.mimi.decode_step(quantized)
-            yield audio_chunk[0, 0]
-            backbone_input = next_latent
+        # Pad the prompt cache to a reusable shape. Even the final group
+        # needs valid storage for all writes, including unused predictions.
+        caches = model_state["flow_cache"]
+        offset = caches[0].offset
+        groups = math.ceil((max_gen_len - 1) / block_frames)
+        required = offset + 1 + groups * block_frames
+        capacity = max(256, 1 << (required - 1).bit_length())
+        self._expand_flow_cache(model_state, sequence_length=capacity)
+        kv = [(c.keys[:, :, :capacity], c.values[:, :, :capacity]) for c in caches]
+        prev = mx.full((1, 1, self.flow_lm.ldim), float("nan"))
+        block = self._compiled_block
+        if block is None:
+            # When Metal is still building the fast path, avoid compiling
+            # another 28-step graph just to serve the temporary fallback.
+            block = self.flow_lm.sample_block
+            if not model_state.get("_defer_compile"):
+                block = mx.compile(block, inputs=self.flow_lm)
+                self._compiled_block = block
+
+        start = 0
+        stop = max_gen_len
+        while start < max_gen_len:
+            # Emit one frame immediately. If the stop falls exactly between
+            # groups, only the terminal prediction is still outstanding.
+            count = 1 if start == 0 or start == stop else block_frames
+            latents, flags, kv = block(
+                prev,
+                kv,
+                mx.array([offset + start], mx.int32),
+                model_state.get("voice_embedding"),
+                mx.random.state[0],
+                self.lsd_decode_steps,
+                self.temp,
+                self.noise_clamp,
+                self.eos_threshold,
+                count,
+            )
+            prev = latents[:, -1:]
+            decoded = latents * self.flow_lm.emb_std + self.flow_lm.emb_mean
+            quantized = self.mimi.quantizer(decoded.transpose(0, 2, 1))
+            pcm = self.mimi.decode_step(quantized)[0, 0]
+            frames = mx.split(pcm, count)
+            mx.eval(flags, frames, kv, prev)
+            decisions = flags.tolist()
+            if True in decisions:
+                first_eos = start + decisions.index(True)
+                stop = min(stop, first_eos + max(0, frames_after_eos))
+
+            for cache, (keys, values) in zip(caches, kv):
+                cache.keys, cache.values = keys, values
+            # The compiled block reads a private copy of the RNG key. Advance
+            # the public stream once per consumed prediction, including the
+            # unplayed stop frame. Lookahead cannot perturb the next sentence.
+            for i, frame in enumerate(frames):
+                if start + i == max_gen_len:
+                    return
+                for cache in caches:
+                    cache.offset += 1
+                mx.random.normal((1, self.flow_lm.ldim))
+                if start + i == stop:
+                    return
+                yield frame
+            start += count
 
     def generate(
         self,
@@ -374,10 +500,48 @@ class Model(nn.Module):
         if eos_threshold is not None:
             self.eos_threshold = eos_threshold
 
+        warmup = None
         try:
             self._validate_sampling()
+            # Lazy loads and direct load_weights() have no eager loader hook.
+            self._prepare_for_inference(eager=False)
+            # Choose once per request, including all sentences and packets.
+            pipeline = None
+            if self._phonon_warmup is not None:
+                if self._phonon_warmup.pending:
+                    warmup = self._phonon_warmup
+                    warmup.pause()
+                else:
+                    pipeline = self._phonon_warmup.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
-            model_state = self.get_state_for_audio_prompt(prompt)
+            if pipeline is not None and not self._can_accelerate():
+                pipeline = None
+            if (
+                pipeline is not None
+                and self.flow_lm.voice_name is not None
+                and getattr(pipeline, "voices", None) is not None
+            ):
+                index = self.flow_lm.voice_name.index_for_voice(prompt)
+                model_state = {
+                    "flow_cache": self.flow_lm.make_cache(),
+                    "voice_embedding": pipeline.voices[index],
+                }
+            elif pipeline is not None and isinstance(prompt, Path):
+                model_state = pipeline.speaker_state(self, prompt)
+            else:
+                model_state = self.get_state_for_audio_prompt(prompt)
+            # Only accelerate fresh request states. Speaker keys and values
+            # stay in this state and are shared read-only across sentences.
+            if warmup is not None:
+                model_state["_defer_compile"] = True
+            elif pipeline is not None:
+                frames = self._get_flow_cache_num_frames(model_state)
+                if frames <= 1024:
+                    model_state["_pipeline"] = pipeline
+                    if frames:
+                        model_state["_speaker_prefix"] = tuple(
+                            cache.state for cache in model_state["flow_cache"]
+                        )
             if not stream:
                 start_time = time.perf_counter()
                 audio = self.generate_audio(
@@ -441,10 +605,40 @@ class Model(nn.Module):
                 is_final_chunk=True,
             )
         finally:
+            if warmup is not None:
+                warmup.resume()
             self.temp = prev_temp
             self.lsd_decode_steps = prev_lsd
             self.noise_clamp = prev_noise
             self.eos_threshold = prev_eos
+
+    def batch_generate(
+        self,
+        texts: list[str],
+        voices: Optional[list[Optional[str]]] = None,
+        ref_audios: Optional[list[Optional[Union[str, mx.array]]]] = None,
+        temperature: Optional[Union[float, list[float]]] = None,
+        stream: bool = False,
+        streaming_interval: float = 2.0,
+        frames_after_eos: Optional[int] = None,
+        verbose: bool = False,
+        **kwargs,
+    ) -> Iterable[BatchGenerationResult]:
+        """Synthesize independent prompts and identify each result by sequence_idx."""
+        from .batch import generate
+
+        yield from generate(
+            self,
+            texts,
+            voices,
+            ref_audios,
+            temperature,
+            stream,
+            streaming_interval,
+            frames_after_eos,
+            verbose,
+            kwargs,
+        )
 
     def _load_audio(self, audio_conditioning: mx.array | Path | str) -> mx.array:
         if isinstance(audio_conditioning, (str, Path)):
@@ -466,6 +660,13 @@ class Model(nn.Module):
         caches = model_state.get("flow_cache", [])
         for cache in caches:
             if cache.keys is None:
+                continue
+            if (
+                cache.keys.shape[2]
+                == cache.values.shape[2]
+                == cache.offset
+                == num_frames
+            ):
                 continue
             cache.keys = cache.keys[..., :num_frames, :]
             cache.values = cache.values[..., :num_frames, :]
@@ -527,13 +728,13 @@ class Model(nn.Module):
             return load_audio(ref_audio, sample_rate=self.sample_rate)
 
         if self.config.model_path:
-            root = Path(self.config.model_path)
+            directories, default_voice = _voice_paths(self.config.model_path)
             voices = {
                 p.stem.lower(): p
-                for directory in (root / "voices", root / "embeddings")
+                for directory in directories
+                if directory.is_dir()
                 for p in sorted(directory.glob("*.safetensors"))
             }
-            default_voice = root / "default-voice.safetensors"
             if default_voice.is_file():
                 voices.setdefault("default", default_voice)
             if voice is None and voices:
@@ -742,10 +943,15 @@ def _skip_closers(list_of_tokens: list[int], segment_start_idx: int, tokenizer) 
 def split_into_best_sentences(tokenizer, text_to_generate: str) -> list[str]:
     text_to_generate, _ = prepare_text_prompt(text_to_generate)
     text_to_generate = text_to_generate.strip()
-    tokens = tokenizer(text_to_generate)
-    list_of_tokens = tokens.tokens[0].tolist()
 
-    _, *end_of_sentence_tokens = tokenizer(".!...?").tokens[0].tolist()
+    # Split on the host. Custom tokenizers may only expose TokenizedText.
+    def ids(text):
+        if hasattr(tokenizer, "encode_ids"):
+            return tokenizer.encode_ids(text)
+        return tokenizer(text).tokens.tolist()[0]
+
+    list_of_tokens = ids(text_to_generate)
+    _, *end_of_sentence_tokens = ids(".!...?")
 
     end_of_sentences_indices = [0]
     previous_was_end_of_sentence_token = False
