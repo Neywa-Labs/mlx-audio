@@ -5,7 +5,6 @@ import logging
 import threading
 from concurrent.futures import CancelledError, ThreadPoolExecutor
 from functools import partial
-from pathlib import Path
 
 import mlx.core as mx
 import mlx.nn as nn
@@ -426,11 +425,7 @@ class Pipeline:
             )
             mx.eval(self.voices)
         self._speaker = None
-        self._default_voice = (
-            Path(model.config.model_path) / "default-voice.safetensors"
-            if lm.voice_name is None and model.config.model_path
-            else None
-        )
+        self._default_voice = model._default_voice
         self.first = _compile_block(self.flow, self.codec, 1, initial=True)
         self.block = _compile_block(self.flow, self.codec, count)
         self.batch_block = _compile_group(self.flow, self.codec, batched=True)
@@ -485,7 +480,7 @@ class Pipeline:
         # near the normal 50-token chunk size. No user text or voice is used.
         tokens = self.conditioner.prepare(" test" * 48)
         prompt = self.conditioner(tokens).astype(mx.float32)
-        prefix = self._speaker[1] if self._speaker is not None else ()
+        prefix = self._speaker.prefix if self._speaker is not None else ()
         offset = prefix[0][0].shape[2] if prefix else 0
         length = offset + prompt.shape[1]
         fast_prompt = None
@@ -508,36 +503,13 @@ class Pipeline:
         self._local.offset = offset
         self._local.stream = stream
 
-    def default_prefix(self, model, path, *, prime=False):
-        # Only the checkpoint's own sidecar may be retained by the pipeline.
-        if path != self._default_voice:
-            return None
-        stat = path.stat()
-        key = (
-            stat.st_dev,
-            stat.st_ino,
-            stat.st_size,
-            stat.st_mtime_ns,
-            stat.st_ctime_ns,
-        )
-        cached = self._speaker
-        if cached is not None and cached[0] == key:
-            return cached[1]
-
-        prompt = model._load_audio_prompt(path)
-        if not 0 < prompt.shape[1] <= _MAX_PREFIX_FRAMES:
-            return None if prime else model._speaker_prefix(prompt)
-        prefix = model._speaker_prefix(prompt)
-        # Materialize before publishing to a caller on another stream.
-        mx.eval(prefix)
-        self._speaker = (key, prefix)
-        return prefix
-
     def prime_speaker(self, model):
         # A missing or malformed optional sidecar must not break other voices.
         if self._default_voice is not None and self._default_voice.is_file():
             try:
-                self.default_prefix(model, self._default_voice, prime=True)
+                source = model._load_speaker(self._default_voice, self)
+                if source.supported:
+                    model._prepare_speaker(source, self)
             except Exception:
                 logging.getLogger(__name__).debug(
                     "Unable to prepare the default voice", exc_info=True
