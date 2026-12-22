@@ -190,3 +190,54 @@ def test_empty_batch_rows_decode_to_nothing(model, clips):
     padded, _ = pad_with_noise(clips[:2])
     results = model.decode(padded, lengths=mx.array([0, 0], dtype=mx.int32))
     assert [r.text for r in results] == ["", ""]
+
+
+def chunked(model, audio, **kwargs):
+    return model.generate(audio, chunk_duration=1.0, overlap_duration=0.25, **kwargs)
+
+
+@pytest.fixture
+def long_audio():
+    # Six chunks: five of 1 s, then a shorter last one (0.85 s).
+    mx.random.seed(6)
+    return 0.1 * mx.random.normal((73600,))
+
+
+@pytest.mark.parametrize("batch_size", [2, 3, 16])
+def test_chunked_generate_in_batches_matches_one_chunk_at_a_time(
+    model, long_audio, batch_size
+):
+    expected = tokens_of(chunked(model, long_audio))
+    assert len(expected) > 10, "the random model should emit some tokens"
+    assert tokens_of(chunked(model, long_audio, batch_size=batch_size)) == expected
+
+
+def test_equal_length_chunks_share_a_decode_call(model, long_audio, monkeypatch):
+    rows = []
+    decode = model.decode
+
+    def record(mel, *args, **kwargs):
+        rows.append(mel.shape[0])
+        return decode(mel, *args, **kwargs)
+
+    monkeypatch.setattr(model, "decode", record)
+    progress = []
+    chunked(
+        model,
+        long_audio,
+        batch_size=3,
+        chunk_callback=lambda end, total: progress.append((end, total)),
+    )
+
+    # The shorter last chunk is decoded on its own, so no batch needs padding.
+    assert rows == [3, 2, 1]
+    ends = [16000, 28000, 40000, 52000, 64000, 73600]
+    assert progress == [(end, 73600) for end in ends]
+
+
+@pytest.mark.parametrize("batch_size", [0, -1])
+def test_generate_rejects_nonpositive_batch_size(model, long_audio, batch_size):
+    with pytest.raises(ValueError, match="batch_size"):
+        chunked(model, long_audio, batch_size=batch_size)
+    with pytest.raises(ValueError, match="batch_size"):
+        model.generate(long_audio, batch_size=batch_size)
