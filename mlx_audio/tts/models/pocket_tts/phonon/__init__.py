@@ -508,7 +508,7 @@ class Pipeline:
         self._local.offset = offset
         self._local.stream = stream
 
-    def default_prefix(self, model, path):
+    def default_prefix(self, model, path, *, prime=False):
         # Only the checkpoint's own sidecar may be retained by the pipeline.
         if path != self._default_voice:
             return None
@@ -526,10 +526,8 @@ class Pipeline:
 
         prompt = model._load_audio_prompt(path)
         if not 0 < prompt.shape[1] <= _MAX_PREFIX_FRAMES:
-            return None
-        caches = model.flow_lm.make_cache()
-        model.flow_lm.transformer(prompt.astype(mx.float32), caches)
-        prefix = tuple(c.state for c in caches)
+            return None if prime else model._speaker_prefix(prompt)
+        prefix = model._speaker_prefix(prompt)
         # Materialize before publishing to a caller on another stream.
         mx.eval(prefix)
         self._speaker = (key, prefix)
@@ -539,7 +537,7 @@ class Pipeline:
         # A missing or malformed optional sidecar must not break other voices.
         if self._default_voice is not None and self._default_voice.is_file():
             try:
-                self.default_prefix(model, self._default_voice)
+                self.default_prefix(model, self._default_voice, prime=True)
             except Exception:
                 logging.getLogger(__name__).debug(
                     "Unable to prepare the default voice", exc_info=True

@@ -80,6 +80,7 @@ class _AudioChunkBuffer:
 class _Speaker(NamedTuple):
     embedding: mx.array | None
     prefix: tuple = ()
+    is_default: bool = False
 
     @property
     def supported(self):
@@ -496,7 +497,7 @@ class Model(nn.Module):
             return
 
         self._refresh_generation_weights()
-        self.mimi.reset_state()
+        decoder = self.mimi.decoder_stream()
         self._run_flow_lm(model_state=model_state, text_tokens=tokens)
 
         # The first frame always runs alone. Reuse its compiled graph if
@@ -552,7 +553,7 @@ class Model(nn.Module):
             prev = latents[:, -1:]
             decoded = latents * self.flow_lm.emb_std + self.flow_lm.emb_mean
             quantized = self.mimi.quantizer(decoded.transpose(0, 2, 1))
-            pcm = self.mimi.decode_step(quantized)[0, 0]
+            pcm = decoder.decode_step(quantized)[0, 0]
             frames = mx.split(pcm, count)
             mx.eval(flags, frames, kv, prev)
             decisions = flags.tolist()
@@ -576,28 +577,38 @@ class Model(nn.Module):
                 yield frame
             start += count
 
-    def _prepare_speaker(self, prompt, pipeline, *, batched: bool) -> _Speaker:
-        if self.flow_lm.voice_name is not None and pipeline.voices is not None:
+    def _prepare_speaker(self, prompt, pipeline) -> _Speaker:
+        if self.flow_lm.voice_name is not None:
+            if pipeline.voices is None:
+                return _Speaker(self.flow_lm.voice_name.for_voice(prompt))
             index = self.flow_lm.voice_name.index_for_voice(prompt)
             return _Speaker(pipeline.voices[index])
         if isinstance(prompt, Path):
             prefix = pipeline.default_prefix(self, prompt)
             if prefix is not None:
-                # Single requests match the ordinary speaker prefill draw.
-                # Batches reuse this prefix without consuming per-row noise.
-                if not batched:
-                    mx.random.normal((1, self.flow_lm.ldim))
-                return _Speaker(None, prefix)
-        state = self.get_state_for_audio_prompt(prompt)
-        prefix = ()
-        if self._get_flow_cache_num_frames(state):
-            prefix = tuple(cache.state for cache in state["flow_cache"])
-        return _Speaker(state.get("voice_embedding"), prefix)
+                return _Speaker(None, prefix, is_default=True)
+        # Preparing a batch must not consume random draws before we know
+        # whether its rows will run together or as separate requests.
+        conditioning = self._load_audio_prompt(prompt)
+        return _Speaker(None, self._speaker_prefix(conditioning))
+
+    def _speaker_prefix(self, conditioning):
+        if not conditioning.shape[1]:
+            return ()
+        caches = self.flow_lm.make_cache()
+        self.flow_lm.transformer(conditioning.astype(mx.float32), caches)
+        return tuple(cache.state for cache in caches)
 
     def _request_state(self, prompt, pipeline):
         if pipeline is None:
             return self.get_state_for_audio_prompt(prompt)
-        speaker = self._prepare_speaker(prompt, pipeline, batched=False)
+        speaker = self._prepare_speaker(prompt, pipeline)
+        return self._speaker_state(speaker, pipeline)
+
+    def _speaker_state(self, speaker, pipeline):
+        # Serial requests consume one prefill draw per nonempty voice.
+        if speaker.prefix:
+            mx.random.normal((1, self.flow_lm.ldim))
         # A grouped sentence can grow its own cache without mutating the prefix.
         state = {"flow_cache": self.flow_lm.make_cache()}
         if speaker.embedding is not None:
@@ -622,8 +633,6 @@ class Model(nn.Module):
         frames_after_eos: Optional[int] = None,
         **kwargs,
     ) -> Iterable[GenerationResult]:
-        token_count = len(text.split())
-
         sampling = self._sampling_params(temperature, **kwargs)
         warmup = None
         try:
@@ -638,59 +647,72 @@ class Model(nn.Module):
                 pipeline = job.pipeline
             prompt = self._resolve_audio_prompt(voice, ref_audio, verbose)
             model_state = self._request_state(prompt, pipeline)
-            model_state["_sampling"] = sampling
             if warmup is not None:
                 model_state["_defer_compile"] = True
-            if not stream:
-                start_time = time.perf_counter()
-                audio = self.generate_audio(
-                    model_state=model_state,
-                    text_to_generate=text,
-                    frames_after_eos=frames_after_eos,
-                )
-                yield _build_generation_result(
-                    audio=audio,
-                    sample_rate=self.sample_rate,
-                    start_time=start_time,
-                    segment_idx=0,
-                    token_count=token_count,
-                )
-                return
+            yield from self._generate_from_state(
+                text,
+                model_state,
+                sampling,
+                stream,
+                streaming_interval,
+                frames_after_eos,
+            )
+        finally:
+            if warmup is not None:
+                warmup.resume()
 
-            buffer = _AudioChunkBuffer(self.sample_rate, streaming_interval)
-            segment_idx = 0
+    def _generate_from_state(
+        self, text, model_state, sampling, stream, streaming_interval, frames_after_eos
+    ):
+        model_state["_sampling"] = sampling
+        token_count = len(text.split())
+        if not stream:
             start_time = time.perf_counter()
-            for chunk in self.generate_audio_stream(
+            audio = self.generate_audio(
                 model_state=model_state,
                 text_to_generate=text,
                 frames_after_eos=frames_after_eos,
-            ):
-                audio = buffer.push(chunk)
-                if audio is None:
-                    continue
-                yield _build_generation_result(
-                    audio=audio,
-                    sample_rate=self.sample_rate,
-                    start_time=start_time,
-                    segment_idx=segment_idx,
-                    token_count=token_count,
-                    is_streaming_chunk=True,
-                )
-                segment_idx += 1
-                start_time = time.perf_counter()
-
+            )
             yield _build_generation_result(
-                audio=buffer.flush(),
+                audio=audio,
+                sample_rate=self.sample_rate,
+                start_time=start_time,
+                segment_idx=0,
+                token_count=token_count,
+            )
+            return
+
+        buffer = _AudioChunkBuffer(self.sample_rate, streaming_interval)
+        segment_idx = 0
+        start_time = time.perf_counter()
+        for chunk in self.generate_audio_stream(
+            model_state=model_state,
+            text_to_generate=text,
+            frames_after_eos=frames_after_eos,
+        ):
+            audio = buffer.push(chunk)
+            if audio is None:
+                continue
+            yield _build_generation_result(
+                audio=audio,
                 sample_rate=self.sample_rate,
                 start_time=start_time,
                 segment_idx=segment_idx,
                 token_count=token_count,
                 is_streaming_chunk=True,
-                is_final_chunk=True,
             )
-        finally:
-            if warmup is not None:
-                warmup.resume()
+            segment_idx += 1
+            start_time = time.perf_counter()
+
+        yield _build_generation_result(
+            audio=buffer.flush(),
+            sample_rate=self.sample_rate,
+            start_time=start_time,
+            segment_idx=segment_idx,
+            token_count=token_count,
+            is_streaming_chunk=True,
+            is_final_chunk=True,
+        )
 
     def validate_tts_request(
         self, *, input: str, voice=None, ref_audio=None, temperature=None, **kwargs

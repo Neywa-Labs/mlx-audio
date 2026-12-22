@@ -122,23 +122,20 @@ def _prepare_batch(model, requests, tail, verbose, kwargs):
         or kwargs.get("lsd_decode_steps") not in (None, 1)
         or kwargs.get("eos_threshold") is not None
     ):
-        return None
+        return None, (), ()
     pipeline = model._ensure_phonon_warmup().wait()
     if pipeline is None:
-        return None
+        return None, (), ()
     sentences = [list(model._sentences(req.text, tail)) for req in requests]
     if any(not s.supported for parts in sentences for s in parts):
-        return None
+        return None, (), ()
     speakers = [
         model._prepare_speaker(
             model._resolve_audio_prompt(req.voice, req.ref_audio, verbose),
             pipeline,
-            batched=True,
         )
         for req in requests
     ]
-    if any(not speaker.supported for speaker in speakers):
-        return None
     return pipeline, sentences, speakers
 
 
@@ -204,20 +201,35 @@ def generate(
             is_final_chunk=final,
         )
 
-    batch = _prepare_batch(model, requests, frames_after_eos, verbose, kwargs)
-    if batch is None:
+    pipeline, sentences, speakers = _prepare_batch(
+        model, requests, frames_after_eos, verbose, kwargs
+    )
+    if pipeline is None or any(not speaker.supported for speaker in speakers):
         for i, req in enumerate(requests):
-            for part in model.generate(
-                req.text,
-                voice=req.voice,
-                ref_audio=req.ref_audio,
-                temperature=req.sampling.temperature,
-                stream=stream,
-                streaming_interval=streaming_interval,
-                frames_after_eos=frames_after_eos,
-                verbose=verbose,
-                **kwargs,
-            ):
+            if pipeline is None:
+                parts = model.generate(
+                    req.text,
+                    voice=req.voice,
+                    ref_audio=req.ref_audio,
+                    temperature=req.sampling.temperature,
+                    stream=stream,
+                    streaming_interval=streaming_interval,
+                    frames_after_eos=frames_after_eos,
+                    verbose=verbose,
+                    **kwargs,
+                )
+            else:
+                # Reuse the prepared prefix instead of loading the voice again.
+                state = model._speaker_state(speakers[i], pipeline)
+                parts = model._generate_from_state(
+                    req.text,
+                    state,
+                    req.sampling,
+                    stream,
+                    streaming_interval,
+                    frames_after_eos,
+                )
+            for part in parts:
                 yield BatchGenerationResult(
                     audio=part.audio,
                     sequence_idx=i,
@@ -233,14 +245,20 @@ def generate(
 
         return
 
-    pipeline, sentences, speakers = batch
+    # A true batch skips the prefill draw for cached default voices.
+    for speaker in speakers:
+        if speaker.prefix and not speaker.is_default:
+            mx.random.normal((1, model.flow_lm.ldim))
     buffers = [
         _AudioChunkBuffer(rate, streaming_interval if stream else None)
         for _ in requests
     ]
     for j in range(max(map(len, sentences))):
         indices = [i for i, parts in enumerate(sentences) if j < len(parts)]
-        rows = [(sentences[i][j], *speakers[i]) for i in indices]
+        rows = [
+            (sentences[i][j], speakers[i].embedding, speakers[i].prefix)
+            for i in indices
+        ]
         # A later sentence can have fewer active rows in a different layout.
         active_sampling = [requests[i].sampling for i in indices]
         for offset, pcm, stops in _packets(model, pipeline, rows, active_sampling):

@@ -1188,6 +1188,26 @@ def test_streaming_decoder_preserves_window_and_reset(config):
     np.testing.assert_allclose(actual, decode(), atol=1e-5)
 
 
+def test_grouped_streams_keep_independent_decoder_history(config):
+    model = Model(config)
+    sampling = model._sampling_params(temperature=0, eos_threshold=1e9)
+
+    def stream(text):
+        state = model.init_state()
+        state["_sampling"] = sampling
+        return model._decode_sentence(state, model._prepare_sentence(text, 0))
+
+    expected = list(stream("Hello world."))
+    first = stream("Hello world.")
+    head = next(first)
+    other = stream("Another test!")
+    next(other)
+    other.close()
+    np.testing.assert_array_equal(
+        mx.concatenate([head, *first]), mx.concatenate(expected)
+    )
+
+
 @pytest.mark.parametrize("tail", [0, 1, 3])
 def test_stream_yields_correct_audio_tail(config, tail):
     model = Model(config)
@@ -1318,7 +1338,9 @@ def test_phonon_warmup_switches_only_between_requests(
     )
     monkeypatch.setattr(phonon, "_WARMUP_BUDGET", 0)
     monkeypatch.setattr(phonon.kernels, "compatible_keys", lambda count: True)
-    monkeypatch.setattr(Model, "get_state_for_audio_prompt", lambda self, prompt: {})
+    monkeypatch.setattr(
+        Model, "_load_audio_prompt", lambda self, prompt: mx.zeros((1, 0, 8))
+    )
     paths = []
 
     def packets(self, model_state, **kwargs):
@@ -1407,7 +1429,7 @@ def test_default_speaker_reuse_is_private_and_tracks_replacement(config, tmp_pat
     pipeline.prime_speaker(model)
     assert mx.random.state[0] is before
     with patch.object(model, "_load_audio_prompt", side_effect=AssertionError):
-        batch_speaker = model._prepare_speaker(path, pipeline, batched=True)
+        batch_speaker = model._prepare_speaker(path, pipeline)
         assert mx.random.state[0] is before
         first = model._request_state(path, pipeline)
         assert batch_speaker.prefix is first["_speaker_prefix"]
@@ -1526,6 +1548,46 @@ def test_batch_generate_validates_inputs_and_preserves_single_request(config):
 def test_phonon_sentence_bounds(tokens, limit, tail, expected):
     sentence = pocket_tts._Sentence(mx.zeros((1, tokens), mx.int32), limit, tail)
     assert sentence.supported is expected
+
+
+@pytest.mark.parametrize("lengths", [(5, 5), (3, 5), (5, 3)])
+def test_long_speaker_fallback_loads_once_and_matches_serial(
+    config, tmp_path, monkeypatch, lengths
+):
+    from types import SimpleNamespace
+
+    monkeypatch.setattr(pocket_tts, "_MAX_PREFIX_FRAMES", 4)
+    model = Model(config)
+    monkeypatch.setattr(model, "_can_accelerate", lambda sampling=None: True)
+
+    # Stand in for a supported row in a mixed batch.
+    def generate(model, voice, tokens, limit, tail, sampling, prefix):
+        yield mx.random.normal((8,))
+
+    pipeline = SimpleNamespace(voices=None, generate=generate)
+    model._phonon_warmup = SimpleNamespace(
+        pending=False, pipeline=pipeline, wait=lambda: pipeline
+    )
+    texts = ["Hello world.", "Another test!"]
+    voices = []
+    for i, length in enumerate(lengths):
+        path = tmp_path / f"voice-{i}.safetensors"
+        mx.save_safetensors(str(path), {"emb": mx.random.normal((1, length, 8))})
+        voices.append(str(path))
+
+    mx.random.seed(123)
+    expected = [next(model.generate(t, voice=v)).audio for t, v in zip(texts, voices)]
+    key = mx.random.state[0]
+    mx.random.seed(123)
+    with patch.object(
+        model, "_load_audio_prompt", wraps=model._load_audio_prompt
+    ) as load:
+        results = list(model.batch_generate(texts, voices=voices))
+    assert load.call_count == len(voices)
+    assert [r.sequence_idx for r in results] == [0, 1]
+    for result, audio in zip(results, expected):
+        np.testing.assert_array_equal(result.audio, audio)
+    np.testing.assert_array_equal(mx.random.state[0], key)
 
 
 def test_batch_serial_fallback_keeps_input_indices(config):
