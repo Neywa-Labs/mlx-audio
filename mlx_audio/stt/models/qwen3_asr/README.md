@@ -33,6 +33,7 @@ uv run mlx_audio.stt.generate --model mlx-community/Qwen3-ASR-0.6B-8bit --audio 
 # Word-level alignment (requires text input)
 uv run mlx_audio.stt.generate --model mlx-community/Qwen3-ForcedAligner-0.6B-8bit \
     --audio audio.wav \
+    --output-path output \
     --text "The transcript to align" \
     --language English
 ```

@@ -653,18 +653,11 @@ result = model.generate("audio.wav", transcription_delay_ms=240)
 
 Specialized model for medical terms and dictation.
 
-```python
-from mlx_audio.stt.utils import load, transcribe
+The weights are gated: accept the terms on the [google/medasr](https://huggingface.co/google/medasr) page and log in with `hf auth login` first. The Hugging Face feature extractor used by the example also needs PyTorch.
 
-model = load("mlx-community/medasr")
-result = transcribe("medical_dictation.wav", model=model)
-print(result["text"])
-```
-
-**Live Transcription Example:**
 ```bash
-# Continuous live transcription with VAD
-python examples/medasr_live.py
+pip install torch
+python examples/medasr_transcribe.py medical_dictation.wav
 ```
 
 ### SAM-Audio (Source Separation)
