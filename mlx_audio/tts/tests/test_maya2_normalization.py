@@ -182,6 +182,25 @@ def test_hh_mm_ss_is_read_as_a_duration(text, lang, expected):
 
 
 @pytest.mark.parametrize(
+    "text, expected",
+    [
+        ("He finished 2nd.", "He finished second."),
+        ("the 21st century", "the twenty first century"),
+        ("his 12th birthday", "his twelfth birthday"),
+        ("7th, 8th and 9th", "seventh, eighth and ninth"),
+        ("the 101st time", "the one hundred first time"),
+        ("the 1,000th visitor", "the one thousandth visitor"),
+        ("a 2nd-place finish", "a second-place finish"),
+        ("1st January 2024", "first January two thousand twenty four"),
+        ("January 1st, 2024", "first January two thousand twenty four"),
+        ("on March 3rd", "on third March"),
+    ],
+)
+def test_english_ordinals(text, expected):
+    assert normalise_text(text, "en") == expected
+
+
+@pytest.mark.parametrize(
     "text",
     [
         "31/02/2025",
