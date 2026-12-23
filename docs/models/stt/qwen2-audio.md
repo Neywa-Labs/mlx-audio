@@ -17,6 +17,7 @@ Qwen2-Audio is a multimodal audio-language model that handles more than transcri
     python -m mlx_audio.stt.generate \
         --model mlx-community/Qwen2-Audio-7B-Instruct-4bit \
         --audio audio.wav \
+        --output-path output \
         --prompt "Transcribe the audio."
     ```
 
