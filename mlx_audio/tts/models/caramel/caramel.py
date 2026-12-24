@@ -326,9 +326,8 @@ class Model(CaramelAcousticModel):
             for patch, _, final in patches:
                 pending.append(patch)
                 if len(pending) == 2 or final:
-                    yield self.vocoder.decode(
-                        mx.concatenate(pending, axis=1), state
-                    ), final
+                    audio = self.vocoder.decode(mx.concatenate(pending, axis=1), state)
+                    yield audio, len(pending), final
                     pending.clear()
             return
 
@@ -337,7 +336,7 @@ class Model(CaramelAcousticModel):
             batch.append(patch)
         latents = mx.concatenate(batch, axis=1)
         if len(finished) == 1:
-            yield self.vocoder.decode(latents), True
+            yield self.vocoder.decode(latents), len(batch), True
             return
         candidates = []
         for k, end in enumerate(finished):
@@ -349,7 +348,7 @@ class Model(CaramelAcousticModel):
         idx = _score_candidates(
             candidates, np.asarray(self._voices[voice]["vec"]), self.sample_rate
         )
-        yield mx.array(candidates[idx][1]), True
+        yield mx.array(candidates[idx][1]), finished[idx] or len(batch), True
 
     def generate(
         self,
@@ -403,23 +402,26 @@ class Model(CaramelAcousticModel):
         patches = self._patches(
             text_ids, voice, seed, steps, schedule, best_of, max_tokens
         )
-        for audio, final in self._decode(patches, voice, stream):
+        prompt_tokens = len(text_ids)
+        for audio, patch_count, final in self._decode(patches, voice, stream):
             mx.eval(audio)
             elapsed = time.perf_counter() - start
             samples = audio.size
             duration = samples / self.sample_rate
             hours, rem = divmod(duration, 3600)
             minutes, seconds = divmod(rem, 60)
-            tokens = len(text_ids)
             yield GenerationResult(
                 audio=audio,
                 samples=samples,
                 sample_rate=self.sample_rate,
                 segment_idx=0,
-                token_count=tokens,
+                token_count=patch_count,
                 audio_duration=f"{int(hours):02}:{int(minutes):02}:{seconds:06.3f}",
                 real_time_factor=duration / elapsed,
-                prompt={"tokens": tokens, "tokens-per-sec": tokens / elapsed},
+                prompt={
+                    "tokens": prompt_tokens,
+                    "tokens-per-sec": prompt_tokens / elapsed,
+                },
                 audio_samples={
                     "samples": samples,
                     "samples-per-sec": samples / elapsed,
@@ -429,4 +431,5 @@ class Model(CaramelAcousticModel):
                 is_streaming_chunk=stream,
                 is_final_chunk=final,
             )
+            prompt_tokens = 0
             start = time.perf_counter()

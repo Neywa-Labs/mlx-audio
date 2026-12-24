@@ -31,4 +31,6 @@ for chunk in model.generate(
 
 The default voice is `caramel-2-female`. Offline generation ranks four takes with 16 flow steps each and returns the selected waveform. Set `best_of=1` to skip ranking. Streaming uses one take with seven steps and emits 320 ms chunks, with a shorter final chunk when needed. To compare the two modes use the same voice, `seed`, `steps` and `best_of=1`.
 
-Both paths return the vocoder output before the publisher's optional file-processing tools. MLX Audio does not apply the standalone script's mastering chain. The Python `max_tokens` argument limits acoustic patches (160 ms each), not text tokens.
+Both modes return the raw 48 kHz mono waveform. The publisher's standalone script applies a mastering chain when exporting its offline WAV. MLX Audio leaves that step to the caller.
+
+The Python `max_tokens` argument limits acoustic patches (160 ms each), not text tokens. Each result's `token_count` counts the patches in that result. Only the first chunk reports the prompt tokens.

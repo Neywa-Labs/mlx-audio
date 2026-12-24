@@ -160,9 +160,14 @@ class TestCaramel(unittest.TestCase):
             chunks = list(model.generate(**options, stream=True))
             self.assertIsInstance(result, GenerationResult)
             self.assertEqual(result.samples, 8 * patches)
+            self.assertEqual(result.token_count, patches)
+            self.assertEqual(result.prompt["tokens"], 3)
             self.assertTrue(mx.all(mx.isfinite(result.audio)).item())
             self.assertGreater(mx.max(mx.abs(result.audio)).item(), 0)
             self.assertEqual([c.samples for c in chunks], [16, 8 * (patches - 2)])
+            self.assertEqual([c.token_count for c in chunks], [2, patches - 2])
+            self.assertEqual([c.prompt["tokens"] for c in chunks], [3, 0])
+            self.assertEqual(chunks[1].prompt["tokens-per-sec"], 0)
             self.assertEqual([c.is_final_chunk for c in chunks], [False, True])
             self.assertEqual([c.segment_idx for c in chunks], [0, 0])
             self.assertTrue(all(c.is_streaming_chunk for c in chunks))
@@ -208,6 +213,20 @@ class TestCaramel(unittest.TestCase):
         self.assertFalse(result.is_streaming_chunk)
         self.assertTrue(mx.array_equal(result.audio, mx.array(takes[2][1])).item())
         self.assertEqual(mx.random.state[0].tolist(), before)
+
+    def test_ranked_result_counts_only_the_selected_take(self):
+        from mlx_audio.tts.models.caramel import caramel
+
+        model = load(self._checkpoint())
+        latent = mx.zeros((4, model.patch_size, model.feat_dim))
+        patches = [(latent, [4, 5, 6, None], i == 6) for i in range(7)]
+        with (
+            patch.object(type(model), "_patches", return_value=iter(patches)),
+            patch.object(caramel, "_score_candidates", return_value=1),
+        ):
+            (result,) = model.generate(text="test")
+        self.assertEqual(result.samples, 8 * 5)
+        self.assertEqual(result.token_count, 5)
 
     def test_ranker_prefers_clean_stop_and_matching_voice(self):
         from mlx_audio.tts.models.caramel.ranking import _score_candidates
