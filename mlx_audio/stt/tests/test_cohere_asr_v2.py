@@ -378,3 +378,300 @@ def test_long_audio_aligns_each_chunk_before_decoding_next(monkeypatch, valid_fr
     assert result.text == "hello hello hello hello"
     assert result.unaligned_words == [{"text": "hello", "index": i} for i in range(4)]
     assert "too few" in result.alignment_error
+
+
+def _tiny_word_tokenizer(vocab_size=32):
+    vocab = {
+        "<unk>": 0,
+        "<pad>": 1,
+        "<bos>": 2,
+        "<eos>": 3,
+        "<start>": 4,
+        "<|startofcontext|>": 5,
+        "<|startoftranscript|>": 6,
+        "<|pnc|>": 7,
+        "<|verbatim|>": 8,
+        "<|clean|>": 9,
+        "<|en|>": 10,
+        "<|zh|>": 11,
+        "<|unklang|>": 12,
+    }
+    for idx in range(13, vocab_size):
+        vocab[f"w{idx}"] = idx
+    return Tokenizer(models.WordLevel(vocab, unk_token="<unk>"))
+
+
+def _tiny_alignment_config(num_encoder_layers=2):
+    config = tiny_config()
+    config.encoder_config["num_hidden_layers"] = num_encoder_layers
+    config.decoder_start_token_id = 4
+    config.word_timestamp_layer = 0
+    config.word_timestamp_vocab_size = 10
+    config.word_boundary_layer = min(1, num_encoder_layers - 1)
+    config.word_boundary_hidden_size = 16
+    return config
+
+
+def _param_nbytes(model):
+    return sum(v.nbytes for _, v in tree_flatten(model.parameters()))
+
+
+def _write_supporting_files(root, config, extra_config=None):
+    cfg_dict = asdict(config)
+    if extra_config:
+        cfg_dict.update(extra_config)
+    (root / "config.json").write_text(json.dumps(cfg_dict))
+    _tiny_word_tokenizer(config.vocab_size).save(str(root / "tokenizer.json"))
+    align_dir = root / "alignment_tokenizer"
+    align_dir.mkdir(exist_ok=True)
+    align_vocab = {"<unk>": 0, **{f"a{i}": i for i in range(1, 9)}, "▁": 9}
+    Tokenizer(models.WordLevel(align_vocab, unk_token="<unk>")).save(
+        str(align_dir / "tokenizer.json")
+    )
+    (root / "processor_config.json").write_text(
+        json.dumps({"feature_extractor": {"dither": 0.0}})
+    )
+
+
+def test_in_memory_model_initializes_alignment_heads_eagerly():
+    config = _tiny_alignment_config(num_encoder_layers=2)
+    model = Model(config)
+    assert model._model_path is None
+    assert model._alignment_heads_loaded
+    assert hasattr(model, "word_timestamp_head")
+    assert hasattr(model, "word_boundary_head")
+    # _ensure_alignment_heads is a no-op when already initialized in memory.
+    model._ensure_alignment_heads()
+    assert model._alignment_heads_loaded
+
+
+@pytest.mark.parametrize("layout", ["single", "sharded", "hf_source"])
+@pytest.mark.parametrize("strict", [False, True])
+def test_lazy_alignment_heads_load_on_demand(tmp_path, monkeypatch, layout, strict):
+    from mlx_audio.stt import load as stt_load
+    from mlx_audio.stt.models import cohere_asr_v2 as pkg
+
+    with mx.stream(mx.cpu):
+        mx.random.seed(31)
+        config = _tiny_alignment_config(num_encoder_layers=2)
+        ref = Model(config)
+        ref.eval()
+        mx.eval(ref.parameters())
+        ref_weights = dict(tree_flatten(ref.parameters()))
+        ref_bytes = _param_nbytes(ref)
+        align_bytes = sum(
+            v.nbytes
+            for k, v in ref_weights.items()
+            if k.startswith(("word_timestamp_head.", "word_boundary_head."))
+        )
+        assert align_bytes > 0
+
+        # Save checkpoint in the requested safetensors layout
+        if layout == "single":
+            mx.save_safetensors(str(tmp_path / "model.safetensors"), ref_weights)
+        elif layout == "sharded":
+            core = {
+                k: v
+                for k, v in ref_weights.items()
+                if not k.startswith(("word_timestamp_head.", "word_boundary_head."))
+            }
+            align = {
+                k: v
+                for k, v in ref_weights.items()
+                if k.startswith(("word_timestamp_head.", "word_boundary_head."))
+            }
+            mx.save_safetensors(
+                str(tmp_path / "model-00001-of-00002.safetensors"), core
+            )
+            mx.save_safetensors(
+                str(tmp_path / "model-00002-of-00002.safetensors"), align
+            )
+            weight_map = {k: "model-00001-of-00002.safetensors" for k in core}
+            weight_map.update({k: "model-00002-of-00002.safetensors" for k in align})
+            (tmp_path / "model.safetensors.index.json").write_text(
+                json.dumps({"weight_map": weight_map})
+            )
+        else:
+            # Raw HuggingFace source alignment weights (bfloat16, PyTorch layout).
+            hf_weights = {}
+            for k, v in ref_weights.items():
+                if k.startswith("word_timestamp_head.0."):
+                    nk = k.replace("word_timestamp_head.0.", "aux_ctc.heads.0.net.1.")
+                    nv = v.transpose(0, 2, 1) if v.ndim == 3 else v
+                    hf_weights[nk] = nv.astype(mx.bfloat16)
+                elif k.startswith("word_boundary_head."):
+                    nk = k.replace("word_boundary_head.", "aux_ctc.boundary_head.")
+                    for src, dst in (
+                        ("encoder_projection", "enc_proj"),
+                        ("mel_projection", "mel_proj"),
+                        ("pointwise_conv", "pw"),
+                        ("classifier", "out"),
+                    ):
+                        nk = nk.replace(f".{src}.", f".{dst}.")
+                    if nk == "aux_ctc.boundary_head.subframe_embeddings":
+                        nk = "aux_ctc.boundary_head.sub"
+                    nv = v.transpose(0, 2, 1) if v.ndim == 3 else v
+                    hf_weights[nk] = nv.astype(mx.bfloat16)
+                else:
+                    hf_weights[k] = v
+            mx.save_safetensors(str(tmp_path / "model.safetensors"), hf_weights)
+
+        _write_supporting_files(tmp_path, config)
+
+        # Source loader keeps alignment keys for conversion; runtime skips them.
+        src_keys = set(pkg.load_source_weights(tmp_path))
+        rt_keys = set(pkg.load_runtime_weights(tmp_path))
+        assert len(src_keys) > len(rt_keys)
+
+        loaded = stt_load(tmp_path, strict=strict)
+        loaded._frontend.config.features = 8
+        loaded._frontend.fb = mx.ones((8, 257), dtype=mx.float32) * 0.01
+        assert not hasattr(loaded, "word_timestamp_head")
+        assert not hasattr(loaded, "word_boundary_head")
+        assert not loaded._alignment_heads_loaded
+        assert _param_nbytes(loaded) == ref_bytes - align_bytes
+
+        audio = np.zeros(16000, dtype=np.float32)
+        _ = loaded.generate(audio, max_tokens=4, word_timestamps=False)
+        assert not hasattr(loaded, "word_timestamp_head")
+        assert not hasattr(loaded, "word_boundary_head")
+        assert _param_nbytes(loaded) == ref_bytes - align_bytes
+
+        load_calls = 0
+        opened_files = []
+        orig_loader = pkg.load_alignment_weights
+        orig_mx_load = pkg.mx.load
+
+        def tracked_mx_load(path, *args, **kwargs):
+            opened_files.append(str(path))
+            return orig_mx_load(path, *args, **kwargs)
+
+        def tracked_loader(path):
+            nonlocal load_calls
+            load_calls += 1
+            return orig_loader(path)
+
+        monkeypatch.setattr(pkg, "load_alignment_weights", tracked_loader)
+        monkeypatch.setattr(pkg.mx, "load", tracked_mx_load)
+
+        _ = loaded.generate(audio, max_tokens=4, word_timestamps=True)
+        assert load_calls == 1
+        assert loaded._alignment_heads_loaded
+        assert _param_nbytes(loaded) == ref_bytes
+        assert loaded.word_timestamp_head[0].weight.dtype == mx.float32
+        assert loaded.word_boundary_head.encoder_projection.weight.dtype == mx.float32
+        assert not loaded.word_timestamp_head[0].training
+        assert not loaded.word_boundary_head.training
+        if layout == "sharded":
+            assert opened_files == [str(tmp_path / "model-00002-of-00002.safetensors")]
+
+        # Second call reuses loaded heads with zero disk reads
+        _ = loaded.generate(audio, max_tokens=4, word_timestamps=True)
+        assert load_calls == 1
+
+        if layout != "hf_source":
+            loaded_params = dict(tree_flatten(loaded.parameters()))
+            for k, ref_val in ref_weights.items():
+                if k.startswith(("word_timestamp_head.", "word_boundary_head.")):
+                    np.testing.assert_array_equal(
+                        np.array(loaded_params[k]), np.array(ref_val)
+                    )
+
+
+def test_lazy_alignment_heads_missing_weights_cleans_up(tmp_path):
+    from mlx_audio.stt import load as stt_load
+
+    with mx.stream(mx.cpu):
+        config = _tiny_alignment_config(num_encoder_layers=2)
+        ref = Model(config)
+        core_weights = {
+            k: v
+            for k, v in tree_flatten(ref.parameters())
+            if not k.startswith(("word_timestamp_head.", "word_boundary_head."))
+        }
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), core_weights)
+        _write_supporting_files(tmp_path, config)
+
+        loaded = stt_load(tmp_path, strict=True)
+        loaded._frontend.config.features = 8
+        loaded._frontend.fb = mx.ones((8, 257), dtype=mx.float32) * 0.01
+        with pytest.raises(ValueError, match="Missing alignment head weights"):
+            loaded.generate(np.zeros(16000, dtype=np.float32), word_timestamps=True)
+        assert not hasattr(loaded, "word_timestamp_head")
+        assert not hasattr(loaded, "word_boundary_head")
+        assert not loaded._alignment_heads_loaded
+
+
+def test_lazy_alignment_heads_direct_alignment_logits_trigger(tmp_path):
+    from mlx_audio.stt import load as stt_load
+
+    with mx.stream(mx.cpu):
+        mx.random.seed(37)
+        config = _tiny_alignment_config(num_encoder_layers=2)
+        ref = Model(config)
+        ref.eval()
+        mx.eval(ref.parameters())
+        mx.save_safetensors(
+            str(tmp_path / "model.safetensors"), dict(tree_flatten(ref.parameters()))
+        )
+        _write_supporting_files(tmp_path, config)
+
+        loaded = stt_load(tmp_path, strict=True)
+        assert not loaded._alignment_heads_loaded
+        features = mx.zeros((1, 8, 8), dtype=mx.float32)
+        _, _, states = loaded.encode(features, mx.array([8]), timestamps=True)
+        ctc, boundary = loaded._alignment_logits(states, features, 8)
+        assert loaded._alignment_heads_loaded
+        assert ctc.shape == (2, config.word_timestamp_vocab_size)
+        assert boundary.shape == (8, 2)
+
+
+def test_lazy_alignment_heads_quantized_checkpoint(tmp_path):
+    from mlx_audio.stt import load as stt_load
+
+    with mx.stream(mx.cpu):
+        mx.random.seed(41)
+        config = _tiny_alignment_config(num_encoder_layers=2)
+        for subconfig in (config.encoder_config, config.decoder_config):
+            subconfig.update(hidden_size=64, intermediate_size=128)
+        config.encoder_config["subsampling_conv_channels"] = 32
+        config.decoder_config.update(encoder_hidden_size=64, head_dim=32)
+        config.word_boundary_hidden_size = 64
+
+        ref = Model(config)
+        nn.quantize(
+            ref,
+            group_size=64,
+            bits=4,
+            class_predicate=build_quant_predicate(ref),
+        )
+        ref.eval()
+        mx.eval(ref.parameters())
+        ref_weights = dict(tree_flatten(ref.parameters()))
+        mx.save_safetensors(str(tmp_path / "model.safetensors"), ref_weights)
+        _write_supporting_files(
+            tmp_path,
+            config,
+            extra_config={"quantization": {"group_size": 64, "bits": 4}},
+        )
+
+        loaded = stt_load(tmp_path, strict=True)
+        loaded._frontend.config.features = 8
+        loaded._frontend.fb = mx.ones((8, 257), dtype=mx.float32) * 0.01
+        assert isinstance(loaded.model["decoder"].embed_tokens, nn.QuantizedEmbedding)
+        assert not hasattr(loaded, "word_timestamp_head")
+        assert not hasattr(loaded, "word_boundary_head")
+
+        _ = loaded.generate(
+            np.zeros(16000, dtype=np.float32), max_tokens=4, word_timestamps=True
+        )
+        assert loaded._alignment_heads_loaded
+        assert type(loaded.word_boundary_head.encoder_projection) is nn.Linear
+        assert loaded.word_boundary_head.encoder_projection.weight.dtype == mx.float32
+        assert loaded.word_timestamp_head[0].weight.dtype == mx.float32
+        loaded_params = dict(tree_flatten(loaded.parameters()))
+        for k, ref_val in ref_weights.items():
+            if k.startswith(("word_timestamp_head.", "word_boundary_head.")):
+                np.testing.assert_array_equal(
+                    np.array(loaded_params[k]), np.array(ref_val)
+                )

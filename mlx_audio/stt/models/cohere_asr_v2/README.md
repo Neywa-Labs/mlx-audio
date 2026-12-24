@@ -36,7 +36,8 @@ Input arrays can be NumPy or MLX arrays; pass `sample_rate` when they are not
 in 35-second windows. Segment and word times are in seconds relative to the
 original recording. `max_tokens` limits each chunk's generated tokens.
 
-This port uses greedy, sequential decoding. Automatic language selection does
+This port uses greedy, sequential decoding and loads the float32 alignment
+heads on demand when `word_timestamps=True`. Automatic language selection does
 not return a detected language label. Batched decoding, beam search, and a
 standalone forced-alignment API are not implemented.
 
