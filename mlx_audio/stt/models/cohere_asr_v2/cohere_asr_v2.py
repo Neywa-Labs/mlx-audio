@@ -30,7 +30,17 @@ from .alignment import (
 )
 
 _MAX_ALIGNMENT_BYTES = 4 * 1024**3
+_ALIGNMENT_WEIGHT_PREFIXES = (
+    "word_timestamp_head.",
+    "word_boundary_head.",
+    "aux_ctc.heads.",
+    "aux_ctc.boundary_head.",
+)
 logger = logging.getLogger(__name__)
+
+
+def _is_alignment_weight_key(key: str) -> bool:
+    return key.startswith(_ALIGNMENT_WEIGHT_PREFIXES)
 
 
 def _assign_timed_words(segments, timed):
@@ -77,6 +87,7 @@ class ModelConfig:
 
     @classmethod
     def from_dict(cls, value):
+        raw = value
         value = dict(value)
         # Released checkpoints group the alignment settings in a sub-config.
         # Retain the flat fields when loading earlier MLX conversions.
@@ -95,7 +106,10 @@ class ModelConfig:
             if source in alignment:
                 value[target] = alignment[source]
         names = {f.name for f in fields(cls)}
-        return cls(**{k: v for k, v in value.items() if k in names})
+        cfg = cls(**{k: v for k, v in value.items() if k in names})
+        if "model_path" in raw and raw["model_path"] is not None:
+            cfg._model_path = Path(raw["model_path"])
+        return cfg
 
 
 class FeedForward(nn.Module):
@@ -346,17 +360,88 @@ class Model(nn.Module):
             self.proj_out = nn.Linear(
                 c.decoder_config["hidden_size"], c.vocab_size, bias=False
             )
-        if c.word_timestamp_layer is not None:
+        self._model_path = getattr(c, "_model_path", None)
+        self._alignment_heads_loaded = False
+        if self._model_path is None:
+            self._init_alignment_heads()
+            self._alignment_heads_loaded = self._has_alignment_config()
+        self._frontend = CohereAudioFrontend(PreprocessorConfig())
+        self._tokenizer = None
+        self._alignment_tokenizer = None
+
+    def _has_alignment_config(self):
+        return (
+            self.config.word_timestamp_layer is not None
+            and self.config.word_boundary_layer is not None
+        )
+
+    def _init_alignment_heads(self):
+        c = self.config
+        if c.word_timestamp_layer is not None and not hasattr(
+            self, "word_timestamp_head"
+        ):
             self.word_timestamp_head = [None] * c.word_timestamp_layer + [
                 nn.Conv1d(
                     c.encoder_config["hidden_size"], c.word_timestamp_vocab_size, 1
                 )
             ]
-        if c.word_boundary_layer is not None:
+        if c.word_boundary_layer is not None and not hasattr(
+            self, "word_boundary_head"
+        ):
             self.word_boundary_head = WordBoundaryHead(c)
-        self._frontend = CohereAudioFrontend(PreprocessorConfig())
-        self._tokenizer = None
-        self._alignment_tokenizer = None
+
+    def _ensure_alignment_heads(self):
+        if self._alignment_heads_loaded:
+            return
+        if not self._has_alignment_config():
+            raise ValueError("This checkpoint does not contain word timestamp heads")
+        if self._model_path is None:
+            self._init_alignment_heads()
+            self._alignment_heads_loaded = True
+            return
+
+        from . import load_alignment_weights
+
+        created_timestamp = not hasattr(self, "word_timestamp_head")
+        created_boundary = not hasattr(self, "word_boundary_head")
+        try:
+            self._init_alignment_heads()
+            raw = load_alignment_weights(self._model_path)
+            sanitized = self.sanitize(raw)
+            expected_keys = {
+                k
+                for k, _ in tree_flatten(self.parameters())
+                if k.startswith(("word_timestamp_head.", "word_boundary_head."))
+            }
+            missing = expected_keys - sanitized.keys()
+            if missing:
+                raise ValueError(
+                    f"Missing alignment head weights in {self._model_path}: "
+                    f"{sorted(missing)}"
+                )
+            head_items = [(k, v) for k, v in sanitized.items() if k in expected_keys]
+            self.load_weights(head_items, strict=False)
+            to_eval = []
+            if hasattr(self, "word_timestamp_head"):
+                layer = self.word_timestamp_head[self.config.word_timestamp_layer]
+                if not self.training:
+                    layer.eval()
+                to_eval.extend(v for _, v in tree_flatten(layer.parameters()))
+            if hasattr(self, "word_boundary_head"):
+                if not self.training:
+                    self.word_boundary_head.eval()
+                to_eval.extend(
+                    v for _, v in tree_flatten(self.word_boundary_head.parameters())
+                )
+            if to_eval:
+                mx.eval(*to_eval)
+            self._alignment_heads_loaded = True
+        except Exception:
+            if created_timestamp:
+                self.pop("word_timestamp_head", None)
+            if created_boundary:
+                self.pop("word_boundary_head", None)
+            raise
 
     @property
     def sample_rate(self):
@@ -439,6 +524,7 @@ class Model(nn.Module):
     @classmethod
     def post_load_hook(cls, model, model_path):
         model_path = Path(model_path)
+        model._model_path = model_path
         model._tokenizer = Tokenizer.from_file(str(model_path / "tokenizer.json"))
         alignment_tokenizer_path = model_path / "alignment_tokenizer" / "tokenizer.json"
         model._alignment_tokenizer = (
@@ -510,6 +596,7 @@ class Model(nn.Module):
         ).ids
 
     def _alignment_logits(self, states, features, length):
+        self._ensure_alignment_heads()
         c = self.config
         if not length:
             # The frontend can return only padding for clips shorter than a hop.
@@ -524,6 +611,7 @@ class Model(nn.Module):
             states[c.word_boundary_layer][:, :frames].astype(mx.float32),
             features[:, :length].astype(mx.float32),
         )
+        mx.eval(ctc, boundary)
         return np.array(ctc[0], dtype=np.float32), np.array(
             boundary[0], dtype=np.float32
         )
@@ -542,10 +630,7 @@ class Model(nn.Module):
     ):
         from mlx_audio.stt.utils import load_audio, resample_audio
 
-        if word_timestamps and (
-            self.config.word_timestamp_layer is None
-            or self.config.word_boundary_layer is None
-        ):
+        if word_timestamps and not self._has_alignment_config():
             raise ValueError("This checkpoint does not contain word timestamp heads")
         started = time.perf_counter()
         if isinstance(audio, (str, Path)):
@@ -591,6 +676,7 @@ class Model(nn.Module):
             )
             if aligner.blank + 1 != c.word_timestamp_vocab_size:
                 raise ValueError("Tokenizer and word timestamp vocabulary do not match")
+            self._ensure_alignment_heads()
 
             # Bound the buffered float32 logits before decoding. Each chunk can
             # round up by one encoder frame at its independent subsampling step.
