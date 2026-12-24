@@ -7,6 +7,7 @@ from pathlib import Path
 from unittest.mock import patch
 
 import mlx.core as mx
+import numpy as np
 from mlx.utils import tree_flatten
 from tokenizers import Tokenizer
 from tokenizers.models import WordLevel
@@ -207,6 +208,19 @@ class TestCaramel(unittest.TestCase):
         self.assertFalse(result.is_streaming_chunk)
         self.assertTrue(mx.array_equal(result.audio, mx.array(takes[2][1])).item())
         self.assertEqual(mx.random.state[0].tolist(), before)
+
+    def test_ranker_prefers_clean_stop_and_matching_voice(self):
+        from mlx_audio.tts.models.caramel.ranking import _score_candidates
+
+        # One full patch per take, with identical samples to isolate each term.
+        samples = np.zeros(7680, dtype=np.float32)
+        ref = np.array([1.0, 0.0], dtype=np.float32)
+        match = (ref[None, :], samples, True)
+        truncated = (ref[None, :], samples, False)
+        other = (np.array([[0.0, 1.0]], dtype=np.float32), samples, True)
+        self.assertEqual(_score_candidates([truncated, match], ref, 48000), 1)
+        self.assertEqual(_score_candidates([other, match], ref, 48000), 1)
+        self.assertEqual(_score_candidates([match, other], ref, 48000), 0)
 
     def test_invalid_controls(self):
         model = load(self._checkpoint())
