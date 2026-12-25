@@ -2915,9 +2915,16 @@ class Model(nn.Module):
     def post_load_hook(cls, model: "Model", model_path: Path) -> "Model":
         """Initialize tokenizer and other resources after weight loading."""
         try:
-            from transformers import AutoTokenizer
+            from transformers import AutoTokenizer, Qwen2Config
 
-            model.tokenizer = AutoTokenizer.from_pretrained(str(model_path))
+            try:
+                model.tokenizer = AutoTokenizer.from_pretrained(
+                    str(model_path), config=Qwen2Config(), fix_mistral_regex=True
+                )
+            except TypeError:
+                model.tokenizer = AutoTokenizer.from_pretrained(
+                    str(model_path), config=Qwen2Config()
+                )
         except Exception as e:
             print(f"Warning: Could not load tokenizer: {e}")
 
