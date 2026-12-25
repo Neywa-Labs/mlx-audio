@@ -72,8 +72,12 @@ class MossFormer2SEModel(nn.Module):
             x, self.weight, self.bias, self.eps
         )
 
+    def sanitize(self, weights):
+        # Checkpoint keys are relative to the inner model.
+        return {f"model.{key}": value for key, value in weights.items()}
+
     def load_weights(self, weights, strict: bool = False):
-        self.model.update(tree_unflatten(list(weights)))
+        self.update(tree_unflatten(list(weights)))
         return self
 
     @classmethod
