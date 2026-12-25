@@ -138,6 +138,31 @@ class ChatterboxTurboTTS(nn.Module):
         self._s3tokenizer = s3tokenizer or S3TokenizerV2("speech_tokenizer_v2_25hz")
         self.conds = conds
         self.local_path = local_path
+        self._watermarker = None
+
+    def _apply_watermark(self, wav: mx.array, enabled: bool = True) -> mx.array:
+        """Apply Resemble Perth implicit watermark when `resemble-perth` is installed."""
+        if not enabled or wav.size == 0:
+            return wav
+        watermarker = self._watermarker
+        if watermarker is False:
+            return wav
+        if watermarker is None:
+            try:
+                import perth
+
+                watermarker = perth.PerthImplicitWatermarker()
+                if watermarker is None:
+                    self._watermarker = False
+                    return wav
+                self._watermarker = watermarker
+            except Exception:
+                self._watermarker = False
+                return wav
+        watermarked = watermarker.apply_watermark(
+            np.asarray(wav, dtype=np.float32), sample_rate=self.sample_rate
+        )
+        return mx.array(watermarked, dtype=wav.dtype)
 
     @property
     def sample_rate(self) -> int:
@@ -805,6 +830,7 @@ class ChatterboxTurboTTS(nn.Module):
         streaming_interval: float = 2.0,
         split_pattern: Optional[str] = r"(?<=[.!?])\s+",
         max_tokens: int = 800,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
@@ -974,6 +1000,8 @@ class ChatterboxTurboTTS(nn.Module):
             if wav.ndim == 2:
                 wav = wav.squeeze(0)
 
+            wav = self._apply_watermark(wav, enabled=watermark)
+
             samples = wav.shape[0]
             total_samples += samples
 
@@ -1045,6 +1073,7 @@ class ChatterboxTurboTTS(nn.Module):
         chunk_size: int = 40,
         split_pattern: Optional[str] = r"(?<=[.!?])\s+",
         max_tokens: int = 800,
+        watermark: bool = True,
         **kwargs,
     ) -> Generator[GenerationResult, None, None]:
         """
