@@ -1,8 +1,10 @@
 """Caramel-2 uses three differently structured safetensors files."""
 
+import io
 import json
 import tempfile
 import unittest
+import wave
 from pathlib import Path
 from unittest.mock import patch
 
@@ -255,6 +257,50 @@ class TestCaramel(unittest.TestCase):
         ):
             with self.subTest(kwargs=kwargs), self.assertRaises(ValueError):
                 list(model.generate(**{"text": "test", **kwargs}))
+
+    def test_server_rejects_invalid_requests_before_sending_headers(self):
+        try:
+            from fastapi.testclient import TestClient
+
+            from mlx_audio.server import app, model_provider
+        except ModuleNotFoundError as error:
+            if error.name not in {"fastapi", "uvicorn", "webrtcvad", "multipart"}:
+                raise
+            self.skipTest(f"server extras missing: {error}")
+
+        model = load(self._checkpoint())
+        with (
+            patch.object(model_provider, "load_model", return_value=model),
+            TestClient(app, raise_server_exceptions=False) as client,
+        ):
+            for stream in (False, True):
+                request = dict(
+                    model="caramel", input="test", stream=stream, response_format="wav"
+                )
+                for fields, detail in (
+                    ({"voice": "alloy"}, "Unknown voice"),
+                    ({"instruct": "bogus"}, "Unknown tone"),
+                    ({"input": " "}, "empty"),
+                    ({"input": "<p:200>" * 60}, "context length"),
+                    ({"max_tokens": 0}, "max_tokens"),
+                    # An existing path must be rejected before any audio decoding.
+                    ({"ref_audio": __file__}, "preset voices"),
+                ):
+                    with self.subTest(stream=stream, fields=fields):
+                        response = client.post(
+                            "/v1/audio/speech", json={**request, **fields}
+                        )
+                        self.assertEqual(response.status_code, 400)
+                        self.assertIn(detail, response.json()["detail"])
+                for fields in ({}, {"ref_audio": []}):
+                    with self.subTest(stream=stream, fields=fields):
+                        response = client.post(
+                            "/v1/audio/speech",
+                            json={**request, **fields, "max_tokens": 1},
+                        )
+                        self.assertEqual(response.status_code, 200)
+                        with wave.open(io.BytesIO(response.content)) as audio:
+                            self.assertTrue(audio.readframes(1))
 
     def test_missing_voice_file(self):
         path = self._checkpoint()

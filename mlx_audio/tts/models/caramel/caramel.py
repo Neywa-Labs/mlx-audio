@@ -222,8 +222,6 @@ class Model(CaramelAcousticModel):
         while cache_len < prefix_len + cap + 4:
             cache_len *= 2
         cache_len = min(cache_len, self.max_length)
-        if prefix_len >= cache_len:
-            raise ValueError("Text and voice prefix exceed Caramel's context length.")
         cap = min(cap, max(1, cache_len - prefix_len - 1))
         tok_mx = mx.array([text_ids], dtype=mx.int32)
         text_emb = self.base_lm.embed_tokens(tok_mx)
@@ -350,6 +348,43 @@ class Model(CaramelAcousticModel):
         )
         yield mx.array(candidates[idx][1]), finished[idx] or len(batch), True
 
+    def _prepare_prompt(self, text, voice, style, max_tokens, ref_audio):
+        voice = VOICES[0] if voice is None else voice
+        if not text.strip():
+            raise ValueError("Input text cannot be empty.")
+        if voice not in self.voices:
+            raise ValueError(
+                f"Unknown voice {voice!r}. Choose from: {', '.join(VOICES)}"
+            )
+        if style not in STYLES:
+            raise ValueError(
+                f"Unknown tone {style!r}. Choose from: {', '.join(STYLES)}"
+            )
+        if max_tokens is not None and max_tokens < 1:
+            raise ValueError("max_tokens must be positive.")
+        if ref_audio is not None:
+            raise ValueError("Caramel-2 uses preset voices, not reference audio.")
+        prompt_text = f"({STYLES[style]}){text}" if STYLES[style] else text
+        text_ids = self.tokenizer.encode(prompt_text) + [AUDIO_START_ID]
+        if self._voices[voice]["bk"].shape[3] + len(text_ids) >= self.max_length:
+            raise ValueError("Text and voice prefix exceed Caramel's context length.")
+        return voice, text_ids
+
+    def validate_tts_request(
+        self,
+        *,
+        input,
+        voice=None,
+        instruct=None,
+        max_tokens=None,
+        ref_audio=None,
+        **kwargs,
+    ) -> None:
+        """Reject invalid requests before the server sends audio headers."""
+        if isinstance(ref_audio, list) and not ref_audio:
+            ref_audio = None
+        self._prepare_prompt(input, voice, instruct or "normal", max_tokens, ref_audio)
+
     def generate(
         self,
         text: str,
@@ -367,18 +402,9 @@ class Model(CaramelAcousticModel):
     ) -> Iterator[GenerationResult]:
         """Yield unmastered mono speech. max_tokens counts acoustic patches."""
         start = time.perf_counter()
-        voice = VOICES[0] if voice is None else voice
-        style = instruct or style
-        if not text.strip():
-            raise ValueError("Input text cannot be empty.")
-        if voice not in self.voices:
-            raise ValueError(
-                f"Unknown voice {voice!r}. Choose from: {', '.join(VOICES)}"
-            )
-        if style not in STYLES:
-            raise ValueError(
-                f"Unknown tone {style!r}. Choose from: {', '.join(STYLES)}"
-            )
+        voice, text_ids = self._prepare_prompt(
+            text, voice, instruct or style, max_tokens, kwargs.get("ref_audio")
+        )
         if schedule not in SCHEDULES:
             raise ValueError(
                 f"Unknown schedule {schedule!r}. Choose from: {', '.join(SCHEDULES)}"
@@ -393,12 +419,6 @@ class Model(CaramelAcousticModel):
             raise ValueError("best_of must be between 1 and 4.")
         if stream and best_of != 1:
             raise ValueError("Streaming requires best_of=1.")
-        if max_tokens is not None and max_tokens < 1:
-            raise ValueError("max_tokens must be positive.")
-        if kwargs.get("ref_audio") is not None:
-            raise ValueError("Caramel-2 uses preset voices, not reference audio.")
-        prompt_text = f"({STYLES[style]}){text}" if STYLES[style] else text
-        text_ids = self.tokenizer.encode(prompt_text) + [AUDIO_START_ID]
         patches = self._patches(
             text_ids, voice, seed, steps, schedule, best_of, max_tokens
         )
