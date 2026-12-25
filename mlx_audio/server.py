@@ -13,9 +13,12 @@ import io
 import json
 import os
 import subprocess
+import threading
 import time
 import uuid
+import warnings
 import webbrowser
+from collections import OrderedDict
 from contextlib import ExitStack, asynccontextmanager, contextmanager
 from dataclasses import asdict, dataclass, field, is_dataclass
 from pathlib import Path
@@ -93,25 +96,59 @@ def sanitize_for_json(obj: Any) -> Any:
 
 class ModelProvider:
     def __init__(self):
-        self.models: Dict[str, Dict[str, Any]] = {}
+        self.models: OrderedDict[str, Any] = OrderedDict()
         self.lock = asyncio.Lock()
+        self._models_lock = threading.Lock()
 
     def load_model(self, model_name: str):
-        if model_name not in self.models:
-            self.models[model_name] = load_model(model_name)
+        raw_limit = os.getenv("MLX_AUDIO_MAX_LOADED_MODELS")
+        try:
+            limit = int(raw_limit or "0")
+            if limit < 0:
+                raise ValueError
+        except ValueError:
+            warnings.warn(
+                "MLX_AUDIO_MAX_LOADED_MODELS must be a non-negative integer. "
+                "Using an unlimited model cache.",
+                RuntimeWarning,
+                stacklevel=2,
+            )
+            limit = 0
 
-        return self.models[model_name]
+        with self._models_lock:
+            if model_name in self.models:
+                if limit:
+                    self.models.move_to_end(model_name)
+                return self.models[model_name]
+
+        # The cache cap applies after insertion and eviction under the lock. Loading
+        # before eviction can raise peak memory even on a sequential miss. In-flight
+        # requests can keep evicted models resident until they finish.
+        model = load_model(model_name)
+        evicted = False
+        with self._models_lock:
+            model = self.models.setdefault(model_name, model)
+            if limit:
+                self.models.move_to_end(model_name)
+                while len(self.models) > limit:
+                    self.models.popitem(last=False)
+                    evicted = True
+        if evicted:
+            mx.clear_cache()
+        return model
 
     async def remove_model(self, model_name: str) -> bool:
         async with self.lock:
-            if model_name in self.models:
-                del self.models[model_name]
-                return True
-            return False
+            with self._models_lock:
+                if model_name in self.models:
+                    del self.models[model_name]
+                    return True
+                return False
 
     async def get_available_models(self):
         async with self.lock:
-            return list(self.models.keys())
+            with self._models_lock:
+                return list(self.models.keys())
 
 
 app = FastAPI()
@@ -2336,6 +2373,15 @@ def main():
             "Overrides $MLX_AUDIO_TTS_MAX_BATCH_SIZE."
         ),
     )
+    parser.add_argument(
+        "--max-loaded-models",
+        type=int,
+        default=None,
+        help=(
+            "Maximum number of cached models (0 for unlimited). "
+            "Overrides $MLX_AUDIO_MAX_LOADED_MODELS."
+        ),
+    )
 
     args = parser.parse_args()
     if args.realtime_model:
@@ -2348,6 +2394,8 @@ def main():
         os.environ["MLX_AUDIO_VAD_MODEL"] = args.vad_model
     if args.tts_max_batch_size is not None:
         os.environ["MLX_AUDIO_TTS_MAX_BATCH_SIZE"] = str(args.tts_max_batch_size)
+    if args.max_loaded_models is not None:
+        os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] = str(args.max_loaded_models)
 
     setup_cors(app, args.allowed_origins)
 
