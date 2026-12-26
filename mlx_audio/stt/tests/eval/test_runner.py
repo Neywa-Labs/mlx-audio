@@ -58,6 +58,45 @@ def test_run_seed_tts_eval_with_fake_model(tmp_path):
     assert '"hypothesis": "hello world"' in predictions
 
 
+def test_run_stt_wer_eval_forwards_decode_options(tmp_path):
+    class Model:
+        def generate(self, audio, **kwargs):
+            calls.append(kwargs)
+            return FakeOutput(text="hello")
+
+    calls = []
+    sample = STTEvalSample("utt", tmp_path / "sample.wav", "hello")
+    run_stt_wer_eval(
+        model=Model(),
+        samples=[sample],
+        output_dir=tmp_path,
+        dataset_name="custom",
+        gen_kwargs={"sample_len": 3, "suppress_blank": False, "temperature": 0},
+    )
+
+    assert calls == [{"sample_len": 3, "suppress_blank": False, "temperature": 0}]
+
+
+def test_run_stt_wer_eval_prefers_explicit_generation_options(tmp_path):
+    class Model:
+        def generate(self, audio, language=None, verbose=True):
+            calls.append((language, verbose))
+            return FakeOutput(text="hello")
+
+    calls = []
+    run_stt_wer_eval(
+        model=Model(),
+        samples=[STTEvalSample("utt", tmp_path / "sample.wav", "hello")],
+        output_dir=tmp_path,
+        dataset_name="custom",
+        language="en",
+        verbose=True,
+        gen_kwargs={"language": "de", "verbose": False},
+    )
+
+    assert calls == [("de", False)]
+
+
 def test_run_stt_wer_eval_accepts_bring_your_own_samples(tmp_path):
     audio_path = tmp_path / "sample.wav"
     audio_path.write_bytes(b"not a real wav")
