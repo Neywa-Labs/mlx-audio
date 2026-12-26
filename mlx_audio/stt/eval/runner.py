@@ -222,10 +222,7 @@ def _validate_metrics(metrics: Optional[Iterable[str]]) -> list[str]:
 
 
 def _limit_iterable(iterable: Iterable[T], limit: Optional[int]) -> Iterator[T]:
-    for index, item in enumerate(iterable):
-        if limit is not None and index >= limit:
-            return
-        yield item
+    return itertools.islice(iterable, limit)
 
 
 def _batched(iterable: Iterable[T], batch_size: int) -> Iterator[list[T]]:
