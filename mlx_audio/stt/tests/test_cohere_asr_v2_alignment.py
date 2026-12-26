@@ -7,6 +7,7 @@ from unittest.mock import patch
 import numpy as np
 import pytest
 
+from mlx_audio.stt.models.cohere_asr_v2 import alignment
 from mlx_audio.stt.models.cohere_asr_v2.alignment import (
     ReferenceAligner,
     _detect_quiet_spans,
@@ -68,7 +69,13 @@ class FakeAlignmentTok:
 
     def encode(self, text, add_special_tokens=False):
         class Result:
-            ids = {"hello": [8, 9], "world": [3]}.get(text, [7])
+            ids = {
+                "hello": [8, 9],
+                "world": [3],
+                "another": [1, 2, 4],
+                "1988": [1, 2],
+                "repeat": [1, 1],
+            }.get(text, [7])
 
         return Result()
 
@@ -78,6 +85,120 @@ def _ctc_chunk(path):
     for t, c in enumerate(path):
         out[t, c] = 0.0
     return out
+
+
+def _word_chunk(text, frames, offset=0.0):
+    ctc = np.full((frames, ALIGNMENT_BLANK + 1), -8.0, dtype=np.float32)
+    ctc[:, ALIGNMENT_BLANK] = 0
+    return dict(
+        ctc=ctc,
+        boundary=np.full((frames * 8, 2), -1.0, dtype=np.float32),
+        length=frames * 8,
+        offset=offset,
+        text=text,
+    )
+
+
+@pytest.mark.parametrize("first", [1, 20, 39])
+@pytest.mark.parametrize("offset", [0.0, 0.13])
+def test_word_across_ctc_gaps(first, offset):
+    # Each label peaks in a different utterance. Only one has the whole word.
+    chunk = _word_chunk("another world", 48, offset)
+    ctc = chunk["ctc"]
+    for start in (1, 20, 39):
+        ctc[start + np.arange(3), [1, 2, 4]] = -5
+    ctc[first + np.arange(3), [1, 2, 4]] = 1
+    ctc[[1, 21, 41, 46], [1, 2, 4, 3]] = 5
+    chunk["boundary"][first * 8, 0] = 2
+    chunk["boundary"][(first + 3) * 8, 1] = 2
+    chunks = [chunk]
+    if offset:
+        # The last head frame of the preceding chunk contains padding.
+        chunks.insert(0, dict(_word_chunk("", 2), length=13))
+
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    timed, missed, error = aligner.align_across(None, "en", chunks)
+    assert not missed and error is None
+    assert timed[0][1:] == pytest.approx(
+        (offset + first * 0.08, offset + (first + 3) * 0.08)
+    )
+    assert timed[1][1:] == pytest.approx((offset + 3.68, offset + 3.76))
+
+
+@pytest.mark.parametrize(
+    "word,scores,old,new,start",
+    [
+        ("1988", (4, -6, -7, 6), -1, 2, 0.08),  # One label on each side of a pause.
+        ("repeat", (4, -6, -7, 6), -1, 2, 0.08),  # Separate occurrences.
+        ("repeat", (4, -2, 1, 8), -1, 2, 1.52),  # Both occurrences on the right.
+        ("1988", (4, -4, -5, 5), -1, 2, 0.08),  # Tied paths.
+        ("1988", (-1, -4, -4, -2), -1, 2, 0.08),  # No evidence over blank.
+        ("1988", (6, 1, 2, 7), -1, 2, 0.08),  # Both paths supported.
+        ("1988", (3, 1, -2, 8), -1, 2, 0.08),  # Only the runner-up is complete.
+        ("1988", (4, -2, 1, 8), 1, 2, 0.08),  # Original onset is supported.
+        ("1988", (4, -2, 1, 8), -1, 0, 0.08),  # New onset is unsupported.
+    ],
+)
+def test_word_gap_needs_agreement(word, scores, old, new, start):
+    chunk = _word_chunk(word, 22)
+    chunk["length"] = 173  # The last CTC frame includes padding.
+    last = 1 if word == "repeat" else 2
+    chunk["ctc"][[1, 3, 19, 21], [1, last, 1, last]] = scores
+    chunk["boundary"][[8, 152], 0] = [old, new]
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    timed, missed, error = aligner.align_across(None, "en", [chunk])
+    assert not missed and error is None
+    assert timed[0][1:] == pytest.approx((start, 1.73))
+
+
+@pytest.mark.parametrize("second,start", [(2, 1.92), (1, 0.08)])
+def test_partial_match_cannot_drop_a_repeated_label(second, start):
+    # Two labels attach to skipped speech. The later word has a clear onset
+    # but only one of its first two labels beats blank.
+    chunk = _word_chunk("another", 31)
+    labels = [1, second, 4, 5]
+    chunk["ctc"][[1, 3, 24, 26, 28, 30], [1, second, *labels]] = [4, 4, 1, -1, 6, 7]
+    chunk["boundary"][192, 0] = 2
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    with patch.object(aligner, "_word_labels", return_value=labels):
+        timed, missed, error = aligner.align_across(None, "en", [chunk])
+    assert not missed and error is None
+    assert timed[0][1:] == pytest.approx((start, 2.48))
+
+
+def test_local_alignment_preserves_word_across_chunk_cut():
+    left = _word_chunk("world", 20)
+    right = _word_chunk("1988", 25, offset=1.6)
+    left["ctc"][[5, 15], [3, 1]] = [7, 8]
+    right["ctc"][[1, 3, 19, 21], [1, 2, 1, 2]] = [4, -6, 1, 6]
+    right["boundary"][152, 0] = 2
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    timed, missed, error = aligner.align_across(None, "en", [left, right])
+    assert not missed and error is None
+    assert timed[1][1:] == pytest.approx((1.68, 3.36))
+
+
+@pytest.mark.parametrize("gap,calls", [(12, 1), (13, 3)])
+def test_word_gap_at_refinement_window(gap, calls):
+    chunk = _word_chunk("1988", gap + 3)
+    chunk["ctc"][[1, 2, -2, -1], [1, 2, 1, 2]] = [3, -5, 2, 8]
+    chunk["boundary"][-16, 0] = 2
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    with patch.object(alignment, "ctc_spans", wraps=alignment.ctc_spans) as align:
+        timed, _, _ = aligner.align_across(None, "en", [chunk])
+    assert align.call_count == calls
+    # Even with 13 blank frames, the two complete paths are too close.
+    assert timed[0][1] == pytest.approx(0.08)
+
+
+def test_too_few_frames_for_one_location_keeps_anchors():
+    chunk = _word_chunk("repeat", 29)
+    chunk["ctc"][[1, 21, 23, 25, 27], 1] = 4
+    aligner = ReferenceAligner(FakeTok(), alignment_tokenizer=FakeAlignmentTok())
+    with patch.object(aligner, "_word_labels", return_value=[1] * 5):
+        timed, missed, error = aligner.align_across(None, "en", [chunk])
+    assert not missed and error is None
+    assert timed[0][1:] == pytest.approx((0.08, 2.24))
 
 
 def test_two_chunks_silence_separated():
