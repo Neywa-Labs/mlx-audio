@@ -88,6 +88,16 @@ export default function SpeechSynthesis() {
     { code: "bm_george", label: "bm_george (Male)" },
     { code: "bm_lewis", label: "bm_lewis (Male)" },
   ]
+  // Qwen3-TTS CustomVoice speakers (see mlx_audio/tts/models/qwen3_tts/README.md)
+  const QWEN_VOICES = [
+    { code: "Vivian", label: "Vivian (ZH)" },
+    { code: "Serena", label: "Serena (ZH)" },
+    { code: "Uncle_Fu", label: "Uncle_Fu (ZH)" },
+    { code: "Dylan", label: "Dylan (ZH, Beijing)" },
+    { code: "Eric", label: "Eric (ZH, Sichuan)" },
+    { code: "Ryan", label: "Ryan (EN)" },
+    { code: "Aiden", label: "Aiden (EN)" },
+  ]
   const [liked, setLiked] = useState<boolean | null>(null)
   const [selectedVoice, setSelectedVoice] = useState("conversational_a")
 
@@ -126,6 +136,8 @@ export default function SpeechSynthesis() {
     const m = model.toLowerCase()
     if (m.includes("kokoro")) {
       setSelectedVoice(langCode === "z" ? "zf_xiaobei" : langCode === "b" ? "bf_emma" : "af_heart")
+    } else if (m.includes("qwen3-tts")) {
+      setSelectedVoice("Vivian")
     } else if (m.includes("marvis")) {
       setSelectedVoice("conversational_a")
     }
@@ -296,6 +308,22 @@ export default function SpeechSynthesis() {
                   <ChevronDown className="absolute right-1.5 top-1.5 h-3 w-3 pointer-events-none" />
                 </div>
               )}
+              {model.toLowerCase().includes("qwen3-tts") && (
+                <div className="relative">
+                  <select
+                    className="flex appearance-none items-center rounded-md border border-gray-200 dark:border-gray-700 px-2 py-1 pr-6 text-xs bg-white dark:bg-gray-800"
+                    value={selectedVoice}
+                    onChange={(e) => setSelectedVoice(e.target.value)}
+                  >
+                    {QWEN_VOICES.map((v) => (
+                      <option key={v.code} value={v.code}>
+                        {v.label}
+                      </option>
+                    ))}
+                  </select>
+                  <ChevronDown className="absolute right-1.5 top-1.5 h-3 w-3 pointer-events-none" />
+                </div>
+              )}
               <button
                 className="rounded-md border border-gray-200 dark:border-gray-700 p-1 hover:bg-gray-50 dark:hover:bg-gray-800"
                 onClick={handleDownload}
@@ -358,6 +386,8 @@ export default function SpeechSynthesis() {
                       <option value="Marvis-AI/marvis-tts-250m-v0.1">Marvis-TTS-250m-v0.1</option>
                       <option value="mlx-community/Kokoro-82M-bf16">Kokoro</option>
                       <option value="mlx-community/Spark-TTS-0.5B-bf16">SparkTTS</option>
+                      <option value="mlx-community/Qwen3-TTS-12Hz-0.6B-CustomVoice-8bit">Qwen3-TTS 0.6B (8bit)</option>
+                      <option value="mlx-community/Qwen3-TTS-12Hz-1.7B-CustomVoice-bf16">Qwen3-TTS 1.7B (bf16)</option>
                     </select>
                     <ChevronDown className="absolute right-2 top-2 h-4 w-4 pointer-events-none" />
                   </div>
