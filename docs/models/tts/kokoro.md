@@ -10,18 +10,37 @@ Kokoro is a fast, lightweight (82M parameter) multilingual TTS model with 54 bui
 
 ## Installation
 
-Kokoro requires `misaki` for text processing in all languages:
+Misaki is optional for MLX-Audio. Kokoro loads the Misaki module for the
+selected language when you create a pipeline. The base `misaki` package alone
+doesn't install the language dependencies. Each extra includes the base package.
+
+To enable both Mandarin and Japanese, choose one of the following setups.
+Keep the quotes so zsh treats the brackets literally.
+
+**Activated Python virtual environment**
 
 ```bash
-# Base dependency
-pip install misaki
-
-# Optional language support
-pip install misaki[ja]
-pip install misaki[zh]
+python -m pip install mlx-audio 'misaki[zh,ja]'
+python -m unidic download
 ```
 
+**uv tool**
+
+```bash
+uv tool install --with 'misaki[zh,ja]' mlx-audio
+"$(uv tool dir)/mlx-audio/bin/python" -m unidic download
+```
+
+The `--with` option installs Misaki inside the isolated tool environment.
+Japanese needs the UniDic dictionary once per environment. For Mandarin only,
+use `'misaki[zh]'` and skip the dictionary download. For Japanese only, use
+`'misaki[ja]'` and keep the download step.
+
 ## Usage
+
+Use `--lang_code z --voice zf_xiaobei` for Mandarin or
+`--lang_code j --voice jf_alpha` for Japanese. The English examples below
+require `'misaki[en]'`.
 
 === "CLI"
 
@@ -66,14 +85,14 @@ pip install misaki[zh]
 
 ## Language Codes
 
-| Code | Language | Extra Dependency |
-|------|----------|-----------------|
-| `a` | American English | `pip install misaki` |
-| `b` | British English | `pip install misaki` |
-| `j` | Japanese | `pip install misaki[ja]` |
-| `z` | Mandarin Chinese | `pip install misaki[zh]` |
-| `e` | Spanish | `pip install misaki` |
-| `f` | French | `pip install misaki` |
+| Code | Language | Misaki requirement |
+|------|----------|--------------------|
+| `a` | American English (default) | `'misaki[en]'` |
+| `b` | British English | `'misaki[en]'` |
+| `j` | Japanese | `'misaki[ja]'` + UniDic dictionary |
+| `z` | Mandarin Chinese | `'misaki[zh]'` |
+| `e` | Spanish | `'misaki[en]'` (eSpeak) |
+| `f` | French | `'misaki[en]'` (eSpeak) |
 
 ## Available Voices
 
