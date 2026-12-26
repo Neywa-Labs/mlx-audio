@@ -64,6 +64,22 @@ pip install misaki[zh]
         audio = result.audio  # mx.array waveform
     ```
 
+    **Mixing voices**
+
+    Pass comma-separated names in `voice` to mix voices. Kokoro averages the
+    voice tensors with equal weights before synthesizing speech. Compare
+    `af_heart` with a 50/50 mix of `af_heart` and `af_bella` using the same model:
+
+    ```python
+    single = next(model.generate(text="Good morning.", lang_code="a", voice="af_heart"))
+    mixed = next(
+        model.generate(text="Good morning.", lang_code="a", voice="af_heart,af_bella")
+    )
+
+    assert single.audio.size > 0 and mixed.audio.size > 0
+    assert single.sample_rate == mixed.sample_rate
+    ```
+
 ## Language Codes
 
 | Code | Language | Extra Dependency |
