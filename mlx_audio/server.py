@@ -1518,6 +1518,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
         await websocket.send_json({"status": "ready", "message": "Ready to transcribe"})
         print("Ready to transcribe")
 
+        stop_requested = False
         while True:
             # Receive message
             try:
@@ -1679,9 +1680,22 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                 try:
                     data = json.loads(message["text"])
                     if data.get("action") == "stop":
+                        stop_requested = True
                         break
                 except Exception:
                     pass
+
+        # Transcribe speech that was still waiting for a pause when the client stopped
+        if stop_requested and len(audio_buffer) > 0:
+            await _stream_transcription(
+                websocket,
+                stt_model,
+                np.array(audio_buffer),
+                sample_rate,
+                language,
+                is_partial=False,
+                streaming=streaming,
+            )
 
     except WebSocketDisconnect:
         pass
