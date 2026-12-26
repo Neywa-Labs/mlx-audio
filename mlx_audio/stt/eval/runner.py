@@ -241,13 +241,20 @@ def _transcribe_sample(
     gen_kwargs: dict[str, Any],
     verbose: bool,
 ) -> str:
-    signature = inspect.signature(model_obj.generate)
+    parameters = inspect.signature(model_obj.generate).parameters
+    accepts_kwargs = any(
+        p.kind == inspect.Parameter.VAR_KEYWORD for p in parameters.values()
+    )
     call_kwargs = dict(gen_kwargs)
     if language is not None:
-        call_kwargs["language"] = language
-    if "verbose" in signature.parameters:
-        call_kwargs["verbose"] = verbose
-    call_kwargs = {k: v for k, v in call_kwargs.items() if k in signature.parameters}
+        call_kwargs.setdefault("language", language)
+    if verbose or "verbose" in parameters:
+        call_kwargs.setdefault("verbose", verbose)
+    call_kwargs = {
+        k: v
+        for k, v in call_kwargs.items()
+        if k in parameters or (accepts_kwargs and v is not None)
+    }
 
     result = model_obj.generate(str(audio_path), **call_kwargs)
     return _extract_text(result)
