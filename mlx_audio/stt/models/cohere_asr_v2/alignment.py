@@ -541,7 +541,121 @@ class ReferenceAligner(WordAligner):
         step = self.subsampling_factor // split
         return [(s * step, e * step) for s, e in spans], None
 
-    def _time_words(self, words, label_spans, boundary: np.ndarray, length: int):
+    def _word_location(self, labels, spans, ctc):
+        """Find a single location for a word split across separate utterances."""
+        limit = 2 * self.window // self.subsampling_factor
+        cuts = [
+            i
+            for i, ((_, end), (start, _)) in enumerate(pairwise(spans), 1)
+            if start - end > limit
+        ]
+        if not cuts:
+            return None
+
+        # Align the whole word on each side, allowing one window into each gap.
+        margin = self.window // self.subsampling_factor
+        candidates = []
+        previous_end = None
+        for left, right in pairwise([0, *cuts, len(labels)]):
+            start = spans[left][0] - (margin if left else 0)
+            end = spans[right - 1][1] + (margin if right < len(labels) else 0)
+            try:
+                path = ctc_spans(ctc[start:end], labels, self.blank)
+            except ValueError:
+                return None
+            if any(s - e > limit for (_, e), (s, _) in pairwise(path)):
+                return None
+            first, last = start + path[0][0], start + path[-1][1]
+            if previous_end is not None and first - previous_end <= limit:
+                return None
+            previous_end = last
+
+            # Score relative to blank so different window lengths are comparable.
+            score = support = 0
+            for label, (s, e) in zip(labels, path):
+                frames = ctc[start + s : start + e]
+                delta = frames[:, label].astype(np.float64) - frames[:, self.blank]
+                score += delta.sum()
+                support += int(np.any(delta > 0))
+            if not np.isfinite(score):
+                return None
+            isolated = left == 1 or right == len(labels) - 1
+            edges = (first if left else None, last if right < len(labels) else None)
+            candidates.append((score, support, isolated, edges))
+
+        candidates.sort(key=lambda item: item[0], reverse=True)
+        score, support, isolated, edges = candidates[0]
+        if not support or score == candidates[1][0]:
+            return None
+        # A lone label across a pause can be a real part of the word.
+        # Repeated labels also need independent evidence for each occurrence.
+        if support < len(labels) and (
+            isolated or len(set(labels)) < len(labels) or candidates[1][0] > 0
+        ):
+            return None
+        if any(count == len(labels) for _, count, _, _ in candidates[1:]):
+            return None
+        return edges
+
+    def _refine_word_gaps(self, words, spans, chunks, scores, boundaries):
+        """Move only unsupported boundaries inward, preserving neighboring words."""
+        factor = self.subsampling_factor
+        min_duration = max(1, self.min_duration)
+        offset = index = base = 0
+        for i, (_, labels) in enumerate(words):
+            first = offset
+            offset += len(labels)
+            if (
+                len(labels) < 2
+                or spans[offset - 1][0] - spans[first][1] <= 2 * self.window
+            ):
+                continue
+            start, end = spans[first][0], spans[offset - 1][1]
+            while start >= base + chunks[index]["length"]:
+                base += chunks[index]["length"]
+                index += 1
+            # Only the single-row path includes padding in its last frame.
+            if len(chunks) > 1 and end > base + chunks[index]["length"]:
+                continue
+            local = [
+                ((s - base) // factor, -(-(e - base) // factor))
+                for s, e in spans[first:offset]
+            ]
+            location = self._word_location(labels, local, chunks[index]["ctc"])
+            if location is None:
+                continue
+
+            lo, hi = boundaries[i]
+            proposed = [lo, hi]
+            for side, frame in enumerate(location):
+                if frame is None:
+                    continue
+                old = boundaries[i][side]
+                anchor = base + frame * factor
+                left = max(lo + side * min_duration, anchor - self.window)
+                right = min(hi - (1 - side) * min_duration, anchor + self.window)
+                if left > right:
+                    break
+                values = scores[left : right + 1, side] - self.penalty * np.abs(
+                    np.arange(left, right + 1) - anchor
+                )
+                best = int(np.argmax(values))
+                before = scores[old, side]
+                # A zero logit maps to log(0.5) in the boundary scores.
+                if not before < -math.log(2) < scores[left + best, side]:
+                    break
+                if values[best] <= before - self.penalty * abs(
+                    old - (start, end)[side]
+                ):
+                    break
+                proposed[side] = left + best
+            else:
+                if proposed[1] - proposed[0] >= min_duration:
+                    boundaries[i] = tuple(proposed)
+
+    def _time_words(
+        self, words, label_spans, boundary: np.ndarray, length: int, *, chunks=()
+    ):
         """Word start/end seconds: CTC spans refined by the boundary head."""
         hop = self.hop_duration
         spans = iter(label_spans)
@@ -572,6 +686,10 @@ class ReferenceAligner(WordAligner):
                 min_duration=self.min_duration,
             )
             if boundaries is not None and all(start < end for start, end in boundaries):
+                if chunks:
+                    self._refine_word_gaps(
+                        words, label_spans, chunks, scores, boundaries
+                    )
                 return [(start * hop, end * hop) for start, end in boundaries], None
 
         # The final split CTC frame may start past the valid spectrogram.
@@ -631,8 +749,15 @@ class ReferenceAligner(WordAligner):
             )
             if label_spans is None:
                 return [], unaligned_from(0), error
+            head_frames = min(
+                len(chunk["ctc"]), -(-chunk["length"] // self.subsampling_factor)
+            )
             timed, error = self._time_words(
-                words, label_spans, chunk["boundary"], chunk["length"]
+                words,
+                label_spans,
+                chunk["boundary"],
+                chunk["length"],
+                chunks=chunks if len(labels) + repeats <= head_frames else (),
             )
             if not timed:
                 return [], unaligned_from(0), error
@@ -659,7 +784,7 @@ class ReferenceAligner(WordAligner):
         label_spans = self._spectrogram_spans(spans[:kept_labels], lengths, num_frames)
         boundary = np.concatenate([c["boundary"][: c["length"]] for c in chunks])
         timed_rel, error = self._time_words(
-            kept_words, label_spans, boundary, sum(lengths)
+            kept_words, label_spans, boundary, sum(lengths), chunks=chunks
         )
         timed = [
             (
