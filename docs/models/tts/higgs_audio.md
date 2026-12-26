@@ -119,21 +119,38 @@ Each `.wav` is paired with a matching `.txt` transcript. See `examples/voice_pro
 
 ## Streaming
 
-For chunked streaming output (e.g. Pipecat pipelines), use
-`HiggsAudioServer.generate_stream`:
+For a voice assistant, choose `generate_stream_overlap_add` to start playback
+while the model is still generating. It re-decodes the accumulated audio every
+`emit_every_frames` raw frames. The first chunk can play once there is enough
+decoded audio to hold back `overlap_ms` for a crossfade. Blending that tail
+with the next decode smooths differences at chunk boundaries.
+
+Both examples reuse the `HiggsAudioServer` from above. Replace `play` with
+your playback callback.
 
 ```python
-for pcm_chunk in server.generate_stream(
-    target_text="Generating in chunks for live playback.",
-    reference_audio_path="reference.wav",
-    reference_text="...",
-    chunk_ms=640.0,
+target_text = "Your next meeting starts in ten minutes. Shall I open the agenda?"
+
+for pcm in server.generate_stream_overlap_add(
+    target_text=target_text, emit_every_frames=16, overlap_ms=40.0
 ):
-    # emit or resample pcm_chunk (float32 at 24 kHz)
-    ...
+    play(pcm)
 ```
 
-Current shape: full generate, then chunk the resulting PCM. Per-chunk quality matches non-streaming exactly. Mid-generation streaming (emit-as-you-go) is not yet supported because the neural-vocoder codec produces subtly different PCM at the same sample position when called with different accumulated lengths — boundary discontinuities become audible. Proper overlap-add streaming is follow-up work.
+Choose `generate_stream` if playback can wait for the entire utterance.
+It decodes once and slices the resulting PCM without crossfading. Reducing
+`chunk_ms` makes each slice shorter but won't get you the first chunk sooner.
+
+```python
+for pcm in server.generate_stream(target_text=target_text, chunk_ms=64.0):
+    play(pcm)
+```
+
+Both server methods yield only 1-D NumPy arrays of mono `float32` PCM at
+24 kHz. Consume the iterator until it ends. For per-chunk metadata, the
+lower-level `iter_overlap_add_pcm` in `higgs_audio.serve` yields
+`(pcm, meta)` with the cumulative raw frame count (`frames_total`) and
+a final-chunk flag (`is_final`).
 
 ## Quantization
 
