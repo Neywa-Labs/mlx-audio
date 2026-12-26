@@ -1,6 +1,7 @@
 # Copyright (c) 2025, Prince Canuma and contributors (https://github.com/Blaizzy/mlx-audio)
 
 import unittest
+from unittest.mock import patch
 
 import mlx.core as mx
 import numpy as np
@@ -527,23 +528,56 @@ class _FakeDecodingCodec:
 
 
 class TestStreamingIntegration(unittest.TestCase):
-    """End-to-end exercise of ``iter_overlap_add_pcm`` with tiny weights and a
-    fake codec. Verifies the streaming loop terminates with ``is_final=True``,
-    yields at least one chunk, and produces float32 1-D PCM."""
+    """Exercise both server streams and the lower-level overlap-add iterator."""
 
     def _tiny_setup(self):
-        from mlx_audio.tts.models.higgs_audio.higgs_audio import HiggsAudioModel
-
         cfg = _tiny_config()
         model = HiggsAudioModel(cfg)
         mx.eval(model.parameters())
         codec = _FakeDecodingCodec(samples_per_frame=96)
+        # Sample one non-EOS token per codebook so generation reaches the frame cap.
+        self.sample = self.enterContext(
+            patch(
+                "mlx_audio.tts.models.higgs_audio.higgs_audio.sample_audio",
+                return_value=mx.zeros((1, 1, cfg.audio_num_codebooks), dtype=mx.int32),
+            )
+        )
 
         # Minimal valid prefill inputs — content doesn't matter, only shape.
         T_prompt = 4
         full_embeds = mx.zeros((1, T_prompt, cfg.text_config.hidden_size))
         audio_out_mask = mx.zeros((1, T_prompt), dtype=mx.bool_)
         return cfg, model, codec, full_embeds, audio_out_mask
+
+    def test_server_first_chunk_timing(self):
+        from mlx_audio.tts.models.higgs_audio import HiggsAudioServer
+
+        cfg, model, codec, embeds, mask = self._tiny_setup()
+        server = HiggsAudioServer(model, codec, tokenizer=None, config=cfg)
+        self.enterContext(
+            patch.object(server, "_build_prompt", return_value=(embeds, mask, {}))
+        )
+        target_text = (
+            "Your next meeting starts in ten minutes. Shall I open the agenda?"
+        )
+        max_frames = 48
+        options = dict(
+            target_text=target_text, max_new_frames=max_frames, ras_win_len=None
+        )
+
+        incremental = server.generate_stream_overlap_add(
+            **options, emit_every_frames=16, overlap_ms=40.0
+        )
+        self.assertIsInstance(next(incremental), np.ndarray)
+        self.assertLess(self.sample.call_count, max_frames)
+        self.assertTrue(list(incremental))
+        self.assertEqual(self.sample.call_count, max_frames)
+
+        self.sample.reset_mock()
+        buffered = server.generate_stream(**options, chunk_ms=64.0)
+        self.assertIsInstance(next(buffered), np.ndarray)
+        self.assertEqual(self.sample.call_count, max_frames)
+        self.assertTrue(list(buffered))
 
     def test_streaming_terminates_with_final_chunk(self):
         from mlx_audio.tts.models.higgs_audio.serve import iter_overlap_add_pcm
@@ -562,7 +596,6 @@ class TestStreamingIntegration(unittest.TestCase):
                 top_k=None,
                 ras_win_len=None,
                 ras_max_repeat=2,
-                sampling_warmup_frames=20,  # full greedy → deterministic
                 emit_every_frames=4,
                 overlap_ms=4.0,
                 fade_in_ms=1.0,
@@ -571,7 +604,7 @@ class TestStreamingIntegration(unittest.TestCase):
             )
         )
 
-        self.assertGreater(len(chunks), 0, "streaming must yield at least one chunk")
+        self.assertGreater(len(chunks), 1)
         # Exactly one chunk should be marked final, and it must be the last.
         finals = [i for i, (_, meta) in enumerate(chunks) if meta["is_final"]]
         self.assertEqual(finals, [len(chunks) - 1])
