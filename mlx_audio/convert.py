@@ -549,10 +549,21 @@ def build_quant_predicate(
     return lambda p, m: base_requirements(p, m) and mixed_predicate(p, m)
 
 
-def copy_model_files(source: Path, dest: Path):
-    """Copy supporting files from source to destination."""
+def _custom_checkpoint_files(source: Path) -> set[str]:
+    """Name root checkpoint files that do not follow the model*.safetensors naming.
+
+    These are Mistral's consolidated files, or the only weight file at the root,
+    such as kokoro-v1_0.safetensors.
+    """
+    names = {p.name for p in source.glob("*.safetensors") if "tokenizer" not in p.name}
+    consolidated = {name for name in names if name.startswith("consolidated")}
+    return consolidated or (names if len(names) == 1 else set())
+
+
+def copy_model_files(source: Path, dest: Path, skip: Optional[set[str]] = None):
+    """Copy supporting files from source to destination, except root files in skip."""
     index_path = source / "model.safetensors.index.json"
-    weight_shards = set()
+    weight_shards = set(skip or ())
     if index_path.is_file():
         weight_shards.update(json.loads(index_path.read_text())["weight_map"].values())
     patterns = [
@@ -752,10 +763,15 @@ def convert(
     # Create output directory and copy files
     mlx_path = Path(mlx_path)
     mlx_path.mkdir(parents=True, exist_ok=True)
-    supporting_file_copier = getattr(
-        model_class, "copy_supporting_files", copy_model_files
-    )
-    supporting_file_copier(model_path, mlx_path)
+    supporting_file_copier = getattr(model_class, "copy_supporting_files", None)
+    if supporting_file_copier is not None:
+        supporting_file_copier(model_path, mlx_path)
+    else:
+        # The loader merges every root safetensors file, so a copy of the source
+        # checkpoint would override the converted weights.
+        copy_model_files(
+            model_path, mlx_path, skip=_custom_checkpoint_files(model_path)
+        )
 
     # Save model weights and config
     save_model(mlx_path, model, donate_model=True)
