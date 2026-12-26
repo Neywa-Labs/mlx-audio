@@ -346,17 +346,31 @@ for result in model.generate(
 - Japanese: `jf_alpha`, `jm_kumo`, etc.
 - Chinese: `zf_xiaobei`, `zm_yunxi`, etc.
 
-Kokoro requires `pip install misaki` for text processing. Japanese and Mandarin may additionally require `pip install misaki[ja]` or `pip install misaki[zh]`.
+Kokoro loads Misaki on demand. Install the extra for your language in the
+environment that runs MLX-Audio. Each extra includes the base `misaki` package.
+Quote the brackets to prevent zsh from expanding them.
+
+```bash
+# Mandarin in an activated virtual environment
+python -m pip install mlx-audio 'misaki[zh]'
+
+# Or install Mandarin support inside the uv tool environment
+uv tool install --with 'misaki[zh]' mlx-audio
+```
+
+Use `'misaki[ja]'` for Japanese or `'misaki[zh,ja]'` for both languages, then
+[download the UniDic dictionary in the same environment](docs/models/tts/kokoro.md#installation).
 
 **Language Codes:**
-| Code | Language | Note |
-|------|----------|------|
-| `a` | American English | Default; requires `pip install misaki` |
-| `b` | British English | Requires `pip install misaki` |
-| `j` | Japanese | Requires `pip install misaki[ja]` |
-| `z` | Mandarin Chinese | Requires `pip install misaki[zh]` |
-| `e` | Spanish | Requires `pip install misaki` |
-| `f` | French | Requires `pip install misaki` |
+
+| Code | Language | Misaki requirement |
+|------|----------|--------------------|
+| `a` | American English (default) | `'misaki[en]'` |
+| `b` | British English | `'misaki[en]'` |
+| `j` | Japanese | `'misaki[ja]'` + UniDic dictionary |
+| `z` | Mandarin Chinese | `'misaki[zh]'` |
+| `e` | Spanish | `'misaki[en]'` (eSpeak) |
+| `f` | French | `'misaki[en]'` (eSpeak) |
 
 ### CSM (Voice Cloning)
 
