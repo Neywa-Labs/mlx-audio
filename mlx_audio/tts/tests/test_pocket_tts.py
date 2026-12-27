@@ -1219,6 +1219,30 @@ def test_short_stream_groups_only_when_a_full_block_fits(config, size, expected)
     assert [call.args[0].shape[-1] for call in decode.call_args_list] == expected
 
 
+@pytest.mark.parametrize("frames, expected", [(1, [1]), (2, [1, 1]), (4, [1, 3])])
+def test_phonon_first_packet_groups(config, frames, expected):
+    model = Model(config)
+    model.eos_threshold = 1e9
+    # Use the tiny codec at two frames per second with a full block budget.
+    with (
+        patch.object(model, "_is_phonon_31m", return_value=True),
+        patch.object(model, "_request_state", return_value=model.init_state()),
+        patch.object(model.mimi, "decode_step", wraps=model.mimi.decode_step) as decode,
+    ):
+        stream = model.generate(
+            "Hello " * 15, stream=True, streaming_interval=frames / 2
+        )
+        try:
+            assert next(stream).audio.size == frames * model.mimi.frame_size
+            assert [
+                call.args[0].shape[-1] for call in decode.call_args_list
+            ] == expected
+            next(stream)
+            assert decode.call_args_list[-1].args[0].shape[-1] == 4
+        finally:
+            stream.close()
+
+
 def test_grouped_stream_keeps_rng_and_cache_at_consumer_position(config):
     model = Model(config)
     model.eos_threshold = -1e9
