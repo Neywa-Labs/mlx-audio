@@ -609,6 +609,7 @@ class Model(nn.Module):
             sampler=sampler,
             logits_processors=logits_processors,
             prefill_step_size=prefill_step_size,
+            clear_cache_on_growth=True,
         ):
             if int(token) in eos_token_ids:
                 break
@@ -719,6 +720,7 @@ class Model(nn.Module):
             sampler=sampler,
             logits_processors=logits_processors,
             prefill_step_size=prefill_step_size,
+            clear_cache_on_growth=True,
         ):
             if int(token) in eos_token_ids:
                 break

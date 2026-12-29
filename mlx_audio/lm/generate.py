@@ -12,7 +12,7 @@ import mlx.core as mx
 import mlx.nn as nn
 from mlx.utils import tree_reduce
 
-from .models.cache import make_prompt_cache
+from .models.cache import KVCache, make_prompt_cache
 
 generation_stream = mx.new_thread_local_stream(mx.default_device())
 
@@ -279,6 +279,7 @@ def generate_step(
     prefill_step_size: int = 2048,
     prompt_progress_callback: Optional[Callable[[int, int], None]] = None,
     input_embeddings: Optional[mx.array] = None,
+    clear_cache_on_growth: bool = False,
 ) -> Generator[Tuple[mx.array, mx.array], None, None]:
     if input_embeddings is not None:
         if not _supports_input_embeddings(model):
@@ -348,9 +349,26 @@ def generate_step(
 
     mx.async_eval(token, logprobs)
     count = 0
+    # Plain KVCache reallocates its backing buffers at capacity boundaries,
+    # which are offset by the prompt length. Other cache types retain the
+    # existing periodic clearing behavior.
+    growing_caches = (
+        [cache for cache in prompt_cache if type(cache) is KVCache]
+        if clear_cache_on_growth
+        else []
+    )
     while count != max_tokens:
+        growing = any(
+            cache.keys is None or cache.offset >= cache.keys.shape[2]
+            for cache in growing_caches
+        )
         next_token, next_logprobs = step(token)
         mx.async_eval(next_token, next_logprobs)
+        if growing:
+            # Evaluate the growth step before releasing the old buffers.
+            # Clearing earlier can leave them in flight on the GPU.
+            mx.eval(next_token, next_logprobs)
+            mx.clear_cache()
         if count == 0:
             mx.eval(token)
             prompt_progress_callback(total, total)

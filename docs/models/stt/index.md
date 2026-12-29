@@ -46,6 +46,9 @@ MLX Audio provides a range of speech-to-text models optimized for Apple Silicon,
 
     You can also pass `--q-group-size` to control the quantization group size when needed.
 
+!!! tip "Memory on long MOSS-Transcribe-Diarize recordings"
+    MOSS-Transcribe-Diarize releases unused MLX buffers when its decoding KV cache grows. The live KV cache still grows with the sequence length. If cached buffers remain a concern, a Python application can set an MLX allocator cache limit with `mx.set_cache_limit(1 << 30)` (1 GiB). This is a process-wide setting, not a limit on active model memory, and a lower limit can reduce throughput. Set it before starting concurrent inference and restore the previous limit when appropriate.
+
 ## Unified API
 
 All STT models share the same loading interface:

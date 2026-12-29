@@ -3,6 +3,7 @@ import mlx.nn as nn
 import pytest
 
 from mlx_audio.lm.generate import StreamingDetokenizer, generate_step, stream_generate
+from mlx_audio.lm.models.cache import KVCache
 
 VOCAB = 17
 EOS = 5
@@ -88,6 +89,58 @@ def test_generate_step_respects_max_tokens(max_tokens):
         for t, _ in generate_step(mx.array([1, 2]), CycleModel(), max_tokens=max_tokens)
     ]
     assert len(toks) == max_tokens
+
+
+@pytest.mark.parametrize("prompt_length", [250, 256, 257])
+def test_clear_cache_on_growth_tracks_capacity_not_generated_tokens(
+    monkeypatch, prompt_length
+):
+    class CacheModel(CycleModel):
+        def __call__(self, tokens, cache=None, input_embeddings=None):
+            kv = mx.ones((1, 1, tokens.shape[1], 4))
+            k, v = cache[0].update_and_fetch(kv, kv)
+            return super().__call__(tokens) + (k.sum() + v.sum()) * 0
+
+    clear = mx.clear_cache
+
+    def run(enabled):
+        cache = KVCache()
+        offsets = []
+
+        def record_clear():
+            offsets.append(cache.offset)
+            clear()
+
+        monkeypatch.setattr(mx, "clear_cache", record_clear)
+        pairs = list(
+            generate_step(
+                mx.ones((prompt_length,), dtype=mx.int32),
+                CacheModel(),
+                prompt_cache=[cache],
+                max_tokens=270,
+                clear_cache_on_growth=enabled,
+            )
+        )
+        return pairs, offsets
+
+    baseline, periodic_offsets = run(False)
+    bounded, growth_offsets = run(True)
+    assert [tok for tok, _ in baseline] == [tok for tok, _ in bounded]
+    assert all(mx.array_equal(a, b).item() for (_, a), (_, b) in zip(baseline, bounded))
+    # A full capacity of 512 grows on the next decoded token.
+    assert 513 in growth_offsets
+    assert (513 in periodic_offsets) == (prompt_length == 256)
+    assert set(periodic_offsets) <= set(growth_offsets)
+
+
+def test_clear_cache_on_growth_ignores_custom_cache():
+    tokens = [
+        int(token)
+        for token, _ in generate_step(
+            mx.array([1, 2]), CycleModel(), max_tokens=3, clear_cache_on_growth=True
+        )
+    ]
+    assert tokens == [3, 4, 5]
 
 
 @pytest.mark.parametrize("prefill", [1, 2, 4, 4096])
