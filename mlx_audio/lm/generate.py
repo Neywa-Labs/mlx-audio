@@ -267,6 +267,21 @@ def _encode(tokenizer, prompt: Union[str, mx.array, List[int]]) -> mx.array:
     return mx.array(prompt)
 
 
+def _prompt_cache_capacity(prompt_cache: Optional[Any]) -> int:
+    total = 0
+    for cache in prompt_cache or ():
+        for attr in ("keys", "values"):
+            buf = getattr(cache, attr, None)
+            if isinstance(buf, mx.array):
+                total += buf.nbytes
+            elif isinstance(buf, (list, tuple)):
+                total += sum(item.nbytes for item in buf if isinstance(item, mx.array))
+        nested = getattr(cache, "caches", None)
+        if isinstance(nested, (list, tuple)):
+            total += _prompt_cache_capacity(nested)
+    return total
+
+
 def generate_step(
     prompt: mx.array,
     model: nn.Module,
@@ -344,18 +359,34 @@ def generate_step(
             if input_embeddings is not None:
                 input_embeddings = input_embeddings[count:]
             mx.clear_cache()
+        prev_cache_capacity = _prompt_cache_capacity(prompt_cache)
         token, logprobs = step(prompt, input_embeddings)
+        if _prompt_cache_capacity(prompt_cache) > prev_cache_capacity:
+            mx.eval(token, logprobs, [cache.state for cache in prompt_cache])
+            mx.clear_cache()
 
     mx.async_eval(token, logprobs)
     count = 0
     while count != max_tokens:
+        prev_cache_capacity = _prompt_cache_capacity(prompt_cache)
         next_token, next_logprobs = step(token)
-        mx.async_eval(next_token, next_logprobs)
+        cache_grew = _prompt_cache_capacity(prompt_cache) > prev_cache_capacity
+        if cache_grew:
+            mx.eval(
+                token,
+                logprobs,
+                next_token,
+                next_logprobs,
+                [cache.state for cache in prompt_cache],
+            )
+            mx.clear_cache()
+        else:
+            mx.async_eval(next_token, next_logprobs)
         if count == 0:
             mx.eval(token)
             prompt_progress_callback(total, total)
         yield token.item(), logprobs
-        if count % 256 == 0:
+        if cache_grew or count % 256 == 0:
             mx.clear_cache()
         token, logprobs = next_token, next_logprobs
         count += 1
