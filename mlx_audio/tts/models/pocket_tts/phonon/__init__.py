@@ -22,8 +22,10 @@ _YIELD_TIMEOUT = 0.15
 # Share a warmed trace across short and medium sentences. A prompt and
 # its generation allowance can exceed 256 positions even for 16 words.
 _MIN_CAPACITY = 512
-_SHORT_PROMPT_SIZE = 32
-_PROMPT_SIZE = 64
+# Padding across 12 rows (MLX 0.33) or 32 rows can change FP32 rounding
+# for live tokens. Keep each compiled prompt within one range.
+_PROMPT_SIZES = (12, 32, 64)
+_PROMPT_SIZE = _PROMPT_SIZES[-1]
 _TILE_FRAMES = 4
 
 
@@ -251,9 +253,8 @@ def _compile_prompt(layers, angles, flow_layers):
     def run(x, prefix):
         # Causal attention cannot see right padding. The flow decoder gets
         # the true length and overwrites the first padded slot on step zero.
-        # Crossing 32 rows can change FP32 rounding for live tokens in MLX.
         n = x.shape[1]
-        size = _SHORT_PROMPT_SIZE if n <= _SHORT_PROMPT_SIZE else _PROMPT_SIZE
+        size = next((limit for limit in _PROMPT_SIZES if n <= limit), n)
         if n < size:
             x = mx.pad(x, [(0, 0), (0, size - n), (0, 0)])
         caches = []
@@ -497,8 +498,10 @@ class Pipeline:
             fast_prompt = _compile_prompt(
                 self._prompt_layers, self.angles, self.flow.layers
             )
-            if prompt.shape[1] > _SHORT_PROMPT_SIZE:
-                mx.async_eval(fast_prompt(prompt[:, :_SHORT_PROMPT_SIZE], prefix))
+            for size in _PROMPT_SIZES:
+                if size >= prompt.shape[1]:
+                    break
+                mx.async_eval(fast_prompt(prompt[:, :size], prefix))
             cache = fast_prompt(prompt, prefix)
         else:
             cache = self.prefill(prompt, max(_MIN_CAPACITY, length), prefix)
