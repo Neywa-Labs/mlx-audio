@@ -203,6 +203,10 @@ class Model(nn.Module):
                     self.supported_languages.append(lang_id)
 
         self._icl_cache = {}
+        # Conditioning that is fully determined by (reference voice, language) is folded once
+        # per voice instead of once per request. The dominant serving pattern is a small set
+        # of fixed clone voices receiving many requests, so this block never changes for them.
+        self._icl_conditioning_cache = {}
 
     @property
     def sample_rate(self) -> int:
@@ -704,6 +708,8 @@ class Model(nn.Module):
         ref_text_ids = None
         ref_audio_fingerprint = (ref_audio.size, float(ref_audio.sum()))
         cache_key = (ref_text, ref_audio_fingerprint)
+        # Language participates in the key because it selects the codec prefix tokens.
+        voice_key = (ref_text, ref_audio_fingerprint, language.lower())
         if cache_key in self._icl_cache:
             ref_codes, ref_text_ids = self._icl_cache[cache_key]
 
@@ -764,22 +770,28 @@ class Model(nn.Module):
 
         # 5. Build codec_embed: codec_bos + sum_of_all_codebook_embeddings(ref_codes)
         # ref_codes shape: [1, 16, ref_time]
-        first_cb_codes = ref_codes[:, 0, :]  # [1, ref_time]
-        ref_codec_embed = self.talker.get_input_embeddings()(first_cb_codes)
-        for i in range(config.num_code_groups - 1):
-            cb_codes = ref_codes[:, i + 1, :]
-            ref_codec_embed = (
-                ref_codec_embed
-                + self.talker.code_predictor.codec_embedding[i](cb_codes)
-            )
+        # This whole block is a function of the reference voice only, so it is folded once per
+        # voice rather than rebuilt on every request (see _icl_conditioning_cache).
+        conditioning = getattr(self, "_icl_conditioning_cache", {}).get(voice_key)
+        if conditioning is None:
+            first_cb_codes = ref_codes[:, 0, :]  # [1, ref_time]
+            ref_codec_embed = self.talker.get_input_embeddings()(first_cb_codes)
+            for i in range(config.num_code_groups - 1):
+                cb_codes = ref_codes[:, i + 1, :]
+                ref_codec_embed = (
+                    ref_codec_embed
+                    + self.talker.code_predictor.codec_embedding[i](cb_codes)
+                )
 
-        # Prepend codec_bos
-        codec_bos_embed = self.talker.get_input_embeddings()(
-            mx.array([[config.codec_bos_id]])
-        )
-        codec_embed_icl = mx.concatenate(
-            [codec_bos_embed, ref_codec_embed], axis=1
-        )  # [1, ref_time+1, hidden]
+            # Prepend codec_bos
+            codec_bos_embed = self.talker.get_input_embeddings()(
+                mx.array([[config.codec_bos_id]])
+            )
+            codec_embed_icl = mx.concatenate(
+                [codec_bos_embed, ref_codec_embed], axis=1
+            )  # [1, ref_time+1, hidden]
+        else:
+            codec_bos_embed, codec_embed_icl = conditioning["codec_bos"], conditioning["codec_embed_icl"]
         codec_lens = codec_embed_icl.shape[1]
 
         # Prefill text over codec PAD, then reference codes over text PAD.
@@ -803,65 +815,85 @@ class Model(nn.Module):
             if language.lower() in config.codec_language_id:
                 language_id = config.codec_language_id[language.lower()]
 
-        # 8. Speaker embedding (ICL still uses x-vector)
-        speaker_embed = None
-        if self.speaker_encoder is not None:
-            speaker_embed = self.extract_speaker_embedding(audio_for_spk)
-
-        # 9. Build codec prefix (think/nothink + speaker + pad + bos)
-        if language_id is None:
-            codec_prefill = [
-                config.codec_nothink_id,
-                config.codec_think_bos_id,
-                config.codec_think_eos_id,
-            ]
+        # 8-12. Speaker conditioning, codec prefix, role and combined prefix are all determined by
+        # the reference voice plus the language, so fold them once per voice.
+        if conditioning is not None:
+            role_embed = conditioning["role_embed"]
+            combined_prefix = conditioning["combined_prefix"]
         else:
-            codec_prefill = [
-                config.codec_think_id,
-                config.codec_think_bos_id,
-                language_id,
-                config.codec_think_eos_id,
-            ]
+            # 8. Speaker embedding (ICL still uses x-vector)
+            speaker_embed = None
+            if self.speaker_encoder is not None:
+                speaker_embed = self.extract_speaker_embedding(audio_for_spk)
 
-        codec_prefix_embed = self.talker.get_input_embeddings()(
-            mx.array([codec_prefill])
-        )
-        codec_prefix_suffix = self.talker.get_input_embeddings()(
-            mx.array([[config.codec_pad_id, config.codec_bos_id]])
-        )
+            # 9. Build codec prefix (think/nothink + speaker + pad + bos)
+            if language_id is None:
+                codec_prefill = [
+                    config.codec_nothink_id,
+                    config.codec_think_bos_id,
+                    config.codec_think_eos_id,
+                ]
+            else:
+                codec_prefill = [
+                    config.codec_think_id,
+                    config.codec_think_bos_id,
+                    language_id,
+                    config.codec_think_eos_id,
+                ]
 
-        if speaker_embed is not None:
-            speaker_embed = speaker_embed.astype(codec_prefix_embed.dtype)
-            codec_prefix_embed = mx.concatenate(
-                [
-                    codec_prefix_embed,
-                    speaker_embed.reshape(1, 1, -1),
-                    codec_prefix_suffix,
-                ],
-                axis=1,
+            codec_prefix_embed = self.talker.get_input_embeddings()(
+                mx.array([codec_prefill])
             )
-        else:
-            codec_prefix_embed = mx.concatenate(
-                [codec_prefix_embed, codec_prefix_suffix], axis=1
+            codec_prefix_suffix = self.talker.get_input_embeddings()(
+                mx.array([[config.codec_pad_id, config.codec_bos_id]])
             )
 
-        # 10. Role embedding (first 3 tokens: <|im_start|>assistant\n)
-        role_embed = self.talker.text_projection(
-            self.talker.get_text_embeddings()(target_ids[:, :3])
-        )
+            if speaker_embed is not None:
+                speaker_embed = speaker_embed.astype(codec_prefix_embed.dtype)
+                codec_prefix_embed = mx.concatenate(
+                    [
+                        codec_prefix_embed,
+                        speaker_embed.reshape(1, 1, -1),
+                        codec_prefix_suffix,
+                    ],
+                    axis=1,
+                )
+            else:
+                codec_prefix_embed = mx.concatenate(
+                    [codec_prefix_embed, codec_prefix_suffix], axis=1
+                )
 
-        # 11. Build pad/bos prefix (text side overlaid with codec prefix[:-1])
-        pad_count = codec_prefix_embed.shape[1] - 2
-        pad_embeds = mx.broadcast_to(
-            tts_pad_embed, (1, pad_count, tts_pad_embed.shape[-1])
-        )
-        combined_prefix = mx.concatenate([pad_embeds, tts_bos_embed], axis=1)
-        combined_prefix = combined_prefix + codec_prefix_embed[:, :-1, :]
+            # 10. Role embedding (first 3 tokens: <|im_start|>assistant\n)
+            role_embed = self.talker.text_projection(
+                self.talker.get_text_embeddings()(target_ids[:, :3])
+            )
+
+            # 11. Build pad/bos prefix (text side overlaid with codec prefix[:-1])
+            pad_count = codec_prefix_embed.shape[1] - 2
+            pad_embeds = mx.broadcast_to(
+                tts_pad_embed, (1, pad_count, tts_pad_embed.shape[-1])
+            )
+            combined_prefix = mx.concatenate([pad_embeds, tts_bos_embed], axis=1)
+            combined_prefix = combined_prefix + codec_prefix_embed[:, :-1, :]
 
         # 12. Full input_embeds: role + codec_prefix + icl_embed
         input_embeds = mx.concatenate(
             [role_embed, combined_prefix, icl_input_embed], axis=1
         )
+
+        if conditioning is None:
+            # Populated lazily so models built via __new__ (tests) still work; assign through
+            # object.__setattr__ because nn.Module intercepts attribute writes otherwise.
+            conditioning_cache = getattr(self, "_icl_conditioning_cache", None)
+            if conditioning_cache is None:
+                conditioning_cache = {}
+                object.__setattr__(self, "_icl_conditioning_cache", conditioning_cache)
+            conditioning_cache[voice_key] = {
+                "codec_bos": codec_bos_embed,
+                "codec_embed_icl": codec_embed_icl,
+                "role_embed": role_embed,
+                "combined_prefix": combined_prefix,
+            }
 
         return input_embeds, trailing_text_hidden, tts_pad_embed, ref_codes
 

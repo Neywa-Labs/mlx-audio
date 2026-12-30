@@ -531,6 +531,87 @@ class TestQwen3TTSSpeakerEmbeddingDtype(unittest.TestCase):
         self.assertEqual(tts_pad_embed.dtype, mx.bfloat16)
 
 
+class TestQwen3TTSICLConditioningCache(unittest.TestCase):
+    """The per-voice conditioning block is folded once and must stay bit-exact on reuse."""
+
+    @staticmethod
+    def make_model():
+        model = _make_dtype_test_model()
+        # A tokenizer that actually varies with the text, so a stale cache would show up.
+        model.tokenizer.encode = lambda text: list(range(3 + len(text) + 5))
+        model.talker.embedding = lambda ids: mx.broadcast_to(
+            ids.astype(mx.bfloat16)[..., None], (*ids.shape, 4)
+        )
+        model.speech_tokenizer.encode = lambda audio: mx.zeros(
+            (1, 2, 8), dtype=mx.int32
+        )
+        model._icl_cache = {}
+        return model
+
+    def _kwargs(self):
+        return dict(
+            ref_audio=mx.zeros((2400,), dtype=mx.float32),
+            ref_text="reference transcript",
+        )
+
+    def test_repeated_request_is_bit_exact(self):
+        model = self.make_model()
+        cold = model._prepare_icl_generation_inputs(text="first request", **self._kwargs())
+        warm = model._prepare_icl_generation_inputs(text="first request", **self._kwargs())
+
+        for name, a, b in zip(
+            ("input_embeds", "trailing", "pad", "ref_codes"), cold, warm
+        ):
+            with self.subTest(field=name):
+                self.assertEqual(a.shape, b.shape)
+                self.assertEqual(a.dtype, b.dtype)
+                self.assertTrue(mx.array_equal(a, b).item())
+
+    def test_cached_voice_still_honors_new_target_text(self):
+        model = self.make_model()
+        short = model._prepare_icl_generation_inputs(text="one", **self._kwargs())
+        long = model._prepare_icl_generation_inputs(
+            text="a considerably longer sentence", **self._kwargs()
+        )
+
+        # Different target text must produce a different prefill, even on a cache hit.
+        self.assertNotEqual(short[0].shape, long[0].shape)
+
+    def test_cache_is_keyed_by_language(self):
+        model = self.make_model()
+        model.config.talker_config.codec_language_id = {"chinese": 11, "english": 12}
+        kwargs = dict(text="same text", **self._kwargs())
+
+        zh = model._prepare_icl_generation_inputs(language="chinese", **kwargs)
+        en = model._prepare_icl_generation_inputs(language="english", **kwargs)
+
+        # Language selects different codec prefix tokens, so the prefills must differ.
+        self.assertFalse(mx.array_equal(zh[0], en[0]).item())
+        self.assertEqual(len(model._icl_conditioning_cache), 2)
+
+    def test_distinct_reference_voices_get_distinct_entries(self):
+        model = self.make_model()
+        a = model._prepare_icl_generation_inputs(
+            text="hello",
+            ref_audio=mx.zeros((2400,), dtype=mx.float32),
+            ref_text="voice a",
+        )
+        model._prepare_icl_generation_inputs(
+            text="hello",
+            ref_audio=mx.ones((2400,), dtype=mx.float32),
+            ref_text="voice b",
+        )
+
+        self.assertEqual(len(model._icl_conditioning_cache), 2)
+        # Sanity: the first voice still resolves through its own entry.
+        again = model._prepare_icl_generation_inputs(
+            text="hello",
+            ref_audio=mx.zeros((2400,), dtype=mx.float32),
+            ref_text="voice a",
+        )
+        self.assertTrue(mx.array_equal(a[0], again[0]).item())
+
+
 class _FakeCodePredictor:
     def __init__(self):
         self.codec_embedding = []
