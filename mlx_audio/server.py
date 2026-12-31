@@ -1627,6 +1627,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
         # VAD requires specific frame sizes: 10ms, 20ms, or 30ms at 8kHz, 16kHz, 32kHz, or 48kHz
         vad_frame_duration_ms = 30  # 30ms frames
         vad_frame_size = int(sample_rate * vad_frame_duration_ms / 1000)
+        vad_remainder = np.empty(0, dtype=np.int16)
         print(
             f"VAD initialized: frame_size={vad_frame_size} samples ({vad_frame_duration_ms}ms at {sample_rate}Hz)"
         )
@@ -1661,11 +1662,20 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
             if "bytes" in message:
                 # Audio data received as int16
                 audio_chunk_int16 = np.frombuffer(message["bytes"], dtype=np.int16)
+                if vad_remainder.size:
+                    audio_chunk_int16 = np.concatenate(
+                        (vad_remainder, audio_chunk_int16)
+                    )
 
                 # Process audio in VAD frame sizes to detect speech
                 # WebRTC VAD requires frames of exactly 10ms, 20ms, or 30ms
                 # at sample rates of 8000, 16000, 32000, or 48000 Hz
                 num_frames = len(audio_chunk_int16) // vad_frame_size
+                complete_samples = num_frames * vad_frame_size
+                vad_remainder = audio_chunk_int16[complete_samples:].copy()
+                if not num_frames:
+                    continue
+                audio_chunk_int16 = audio_chunk_int16[:complete_samples]
                 has_speech = False
                 speech_frames = 0
 
@@ -1687,9 +1697,6 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
                             print(f"VAD error (assuming speech): {e}")
                             has_speech = True
                             speech_frames += 1
-
-                # Handle remaining samples that don't form a complete frame
-                # These will be processed in the next chunk
 
                 # WebRTC VAD can stay active briefly after speech ends. Pure
                 # silence doesn't count as new speech after a final attempt.
@@ -1824,6 +1831,7 @@ async def stt_realtime_transcriptions(websocket: WebSocket):
 
         # Transcribe speech that was still waiting for a pause when the client stopped
         if stop_requested and has_pending_speech:
+            audio_buffer.extend(vad_remainder.astype(np.float32) / 32768.0)
             await _stream_transcription(
                 websocket,
                 stt_model,
