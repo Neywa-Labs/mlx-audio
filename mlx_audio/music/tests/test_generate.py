@@ -236,3 +236,84 @@ def test_cli_reads_ace_score_and_passes_load_options(tmp_path):
     assert generate.call_args.kwargs["score"] == score.read_text()
     assert generate.call_args.kwargs["weight_bits"] == 4
     assert generate.call_args.kwargs["loop_depth"] == 3
+
+
+@patch("mlx_audio.music.generate.audio_write")
+def test_generate_music_streaming_writes_via_audio_io(mock_write, tmp_path) -> None:
+    model = MagicMock()
+    model.generate.return_value = [
+        SimpleNamespace(
+            audio=mx.full((8, 2), 0.25),
+            sample_rate=48_000,
+            segment_idx=0,
+            prompt={"ok": True},
+        ),
+        SimpleNamespace(
+            audio=mx.full((8, 2), -0.25),
+            sample_rate=48_000,
+            segment_idx=1,
+            prompt={"ok": True},
+        ),
+    ]
+    out = tmp_path / "stream.wav"
+    generate_music(
+        caption="Warm piano",
+        lyrics="[verse]\nHi",
+        model=model,
+        streaming=True,
+        output_path=out,
+        verbose=False,
+    )
+    model.generate.assert_called_once_with(
+        text="Warm piano", lyrics="[verse]\nHi", seed=0, streaming=True
+    )
+    written_path, audio, sample_rate = mock_write.call_args.args
+    assert written_path == out
+    assert sample_rate == 48_000
+    assert audio.shape == (16, 2)
+
+
+@patch("mlx_audio.music.generate.audio_write")
+def test_generate_music_streaming_skips_flag_for_non_streaming_model(
+    mock_write, tmp_path
+) -> None:
+    class _StrictModel:
+        def __init__(self):
+            self.called_kwargs = None
+
+        def generate(
+            self,
+            text,
+            *,
+            duration=30.0,
+            steps=8,
+            seed=0,
+            cfg_scale=1.0,
+            negative_prompt=None,
+            lyrics=None,
+        ):
+            self.called_kwargs = {
+                "text": text,
+                "duration": duration,
+                "steps": steps,
+                "seed": seed,
+                "cfg_scale": cfg_scale,
+                "negative_prompt": negative_prompt,
+                "lyrics": lyrics,
+            }
+            yield SimpleNamespace(
+                audio=mx.zeros((4, 2)), sample_rate=44_100, segment_idx=0
+            )
+
+    model = _StrictModel()
+    out = tmp_path / "sa3.wav"
+    generate_music(
+        caption="ambient pad",
+        lyrics=None,
+        model=model,
+        streaming=True,
+        output_path=out,
+        verbose=False,
+    )
+    assert model.called_kwargs["text"] == "ambient pad"
+    mock_write.assert_called_once()

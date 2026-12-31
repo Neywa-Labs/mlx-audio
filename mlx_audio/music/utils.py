@@ -16,6 +16,9 @@ from mlx_audio.utils import (
 MODEL_REMAPPING = {
     "ace_music": "ace_music",
     "ace-music-v1-flash": "ace_music",
+    "groovamusic": "groovamusic",
+    "groova-music": "groovamusic",
+    "groova_music": "groovamusic",
     "minimax_music3": "minimax_music3",
     "stable_audio_3": "stable_audio_3",
 }
@@ -43,6 +46,10 @@ def load_model(
     model_type = kwargs.get("model_type") or model_type_from_config(load_config(path))
     if MODEL_REMAPPING.get(model_type) == "ace_music":
         from .models.ace_music.config import DOWNLOAD_PATTERNS
+
+        kwargs.setdefault("allow_patterns", DOWNLOAD_PATTERNS)
+    elif MODEL_REMAPPING.get(model_type) == "groovamusic":
+        from .models.groovamusic.config import DOWNLOAD_PATTERNS
 
         kwargs.setdefault("allow_patterns", DOWNLOAD_PATTERNS)
     model_path = get_model_path(
