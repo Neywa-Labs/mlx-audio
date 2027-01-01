@@ -156,6 +156,147 @@ def test_batched_greedy_decode_matches_each_clip_alone(model):
     assert [tokens_of(r) for r in batched] == alone
 
 
+def test_blank_zero_duration_advances_without_max_symbols():
+    cfg = {
+        **CONFIG,
+        "decoding": dict(model_type="tdt", durations=[0, 1, 2, 3], greedy=None),
+    }
+    model = ParakeetTDT(from_dict(ParakeetTDTArgs, cfg))
+    model.decode_steps_per_sync = 1
+
+    calls = 0
+
+    def scripted_step(feature, current_token, hidden, cell):
+        nonlocal calls
+        calls += 1
+        assert calls <= 16, "blank with duration=0 looped on the same frame"
+        frame_idx = int(feature[0, 0, 0].item())
+        if frame_idx == 1:
+            pred_token = mx.array([2], dtype=mx.int32)
+            decision = mx.array([1], dtype=mx.int32)
+        else:
+            pred_token = mx.array([model.blank_id], dtype=mx.int32)
+            decision = mx.array([0], dtype=mx.int32)
+        return pred_token, decision, hidden, cell
+
+    model._compiled_tdt_step = scripted_step
+
+    features = mx.zeros((1, 3, 32), dtype=mx.float32)
+    features = features.at[0, :, 0].add(mx.arange(3, dtype=mx.float32))
+    result = model._greedy_decode(features, mx.array([3], dtype=mx.int32))[0]
+
+    assert [t.id for s in result.sentences for t in s.tokens] == [2]
+    assert calls <= 4
+
+
+def test_blank_zero_duration_does_not_burn_max_symbols():
+    cfg = {
+        **CONFIG,
+        "decoding": dict(
+            model_type="tdt", durations=[0, 1, 2, 3], greedy=dict(max_symbols=5)
+        ),
+    }
+    model = ParakeetTDT(from_dict(ParakeetTDTArgs, cfg))
+    model.decode_steps_per_sync = 1
+
+    visited_frames = []
+
+    def scripted_step(feature, current_token, hidden, cell):
+        frame_idx = int(feature[0, 0, 0].item())
+        last_tok = int(current_token[0, 0].item())
+        visited_frames.append((frame_idx, last_tok))
+        if frame_idx == 0 and last_tok == model.blank_id:
+            return (
+                mx.array([1], dtype=mx.int32),
+                mx.array([0], dtype=mx.int32),
+                hidden,
+                cell,
+            )
+        if frame_idx == 2:
+            return (
+                mx.array([3], dtype=mx.int32),
+                mx.array([1], dtype=mx.int32),
+                hidden,
+                cell,
+            )
+        return (
+            mx.array([model.blank_id], dtype=mx.int32),
+            mx.array([0], dtype=mx.int32),
+            hidden,
+            cell,
+        )
+
+    model._compiled_tdt_step = scripted_step
+
+    features = mx.zeros((1, 3, 32), dtype=mx.float32)
+    features = features.at[0, :, 0].add(mx.arange(3, dtype=mx.float32))
+    result = model._greedy_decode(features, mx.array([3], dtype=mx.int32))[0]
+
+    assert [t.id for s in result.sentences for t in s.tokens] == [1, 3]
+    # Active steps: frame 0 emits token 1 (dur 0), frame 0 emits blank (advances),
+    # frame 1 emits blank (advances), frame 2 emits token 3 (dur 1, finishes).
+    # One extra masked block runs because completion is checked on previous_done.
+    assert visited_frames[:4] == [
+        (0, model.blank_id),
+        (0, 1),
+        (1, 1),
+        (2, 1),
+    ]
+    assert len(visited_frames) == 5
+
+
+def test_tdt_step_blank_does_not_index_embedding_out_of_bounds():
+    cfg_no_pad = {
+        **CONFIG,
+        "decoder": {**CONFIG["decoder"], "blank_as_pad": False},
+    }
+    mx.random.seed(11)
+    model_no_pad = ParakeetTDT(from_dict(ParakeetTDTArgs, cfg_no_pad))
+    mx.random.seed(11)
+    model_pad = ParakeetTDT(from_dict(ParakeetTDTArgs, CONFIG))
+    # Align the non-blank embedding rows and remaining weights so outputs match.
+    model_pad.decoder.prediction["embed"].weight = mx.concatenate(
+        [
+            model_no_pad.decoder.prediction["embed"].weight,
+            mx.zeros((1, 16), dtype=mx.float32),
+        ],
+        axis=0,
+    )
+    model_pad.decoder.prediction["dec_rnn"] = model_no_pad.decoder.prediction["dec_rnn"]
+    model_pad.joint = model_no_pad.joint
+
+    vocab_size = cfg_no_pad["decoder"]["vocab_size"]
+    orig_embed = model_no_pad.decoder.prediction["embed"]
+    seen_indices = []
+
+    def checked_embed(indices):
+        seen_indices.append(indices)
+        mx.eval(indices)
+        assert int(mx.min(indices).item()) >= 0
+        assert int(mx.max(indices).item()) < vocab_size
+        return orig_embed(indices)
+
+    model_no_pad.decoder.prediction["embed"] = checked_embed
+
+    feature = mx.random.normal((2, 1, 32))
+    current_token = mx.array([[model_no_pad.blank_id], [3]], dtype=mx.int32)
+    h0, c0 = model_no_pad._make_initial_decoder_state(2, mx.float32)
+
+    got = model_no_pad._tdt_step(feature, current_token, h0, c0)
+    expected = model_pad._tdt_step(feature, current_token, h0, c0)
+    mx.eval(*got, *expected)
+
+    assert len(seen_indices) == 1
+    for actual_arr, expected_arr in zip(got, expected):
+        assert mx.allclose(actual_arr, expected_arr, atol=1e-5)
+
+    # Also verify compiled _greedy_decode works with blank_as_pad=False.
+    model_no_pad.decoder.prediction["embed"] = orig_embed
+    features, lengths = encoder_features()
+    results = model_no_pad._greedy_decode(features[:1, :5], mx.array([5]))
+    assert len(results) == 1
+
+
 def test_batched_decode_matches_each_clip_alone(model, clips):
     alone = [tokens_of(model.decode(clip[None])[0]) for clip in clips]
     assert any(alone), "the random model should emit some tokens"

@@ -586,9 +586,12 @@ class ParakeetTDT(Model):
         hidden: mx.array,
         cell: mx.array,
     ) -> tuple[mx.array, mx.array, mx.array, mx.array]:
-        embedded = self.decoder.prediction["embed"](current_token)
-        blank_mask = mx.expand_dims(current_token == self.blank_id, axis=-1)
-        embedded = mx.where(blank_mask, mx.zeros_like(embedded), embedded)
+        is_blank = current_token == self.blank_id
+        safe_token = mx.where(is_blank, 0, current_token)
+        embedded = self.decoder.prediction["embed"](safe_token)
+        embedded = mx.where(
+            mx.expand_dims(is_blank, axis=-1), mx.zeros_like(embedded), embedded
+        )
 
         decoder_output, (hidden_out, cell_out) = self.decoder.prediction["dec_rnn"](
             embedded, (hidden, cell)
@@ -667,7 +670,8 @@ class ParakeetTDT(Model):
                 feature, last_token[:, None], hidden, cell
             )
             duration = durations[decision]
-            emitted = active & (token != self.blank_id)
+            is_blank = token == self.blank_id
+            emitted = active & ~is_blank
             steps.append((token, time, duration, emitted))
 
             # The prediction network only moves on when a token is emitted.
@@ -676,15 +680,19 @@ class ParakeetTDT(Model):
             cell = mx.where(keep, next_cell, cell)
             last_token = mx.where(emitted, token, last_token)
 
+            # A blank leaves the decoder state unchanged, so a zero duration
+            # must advance one frame instead of repeating the same step.
+            step_duration = mx.where(is_blank, mx.maximum(duration, 1), duration)
+
             # Zero-duration emissions stay on the frame, at most max_symbols
             # times in a row before being forced one frame ahead.
             count = new_symbols + 1
-            stay = duration == 0
+            stay = step_duration == 0
             if self.max_symbols is not None:
                 forced = stay & (count >= self.max_symbols)
                 stay = stay & ~forced
-                duration = duration + forced.astype(mx.int32)
-            time = mx.where(active, time + duration, time)
+                step_duration = step_duration + forced.astype(mx.int32)
+            time = mx.where(active, time + step_duration, time)
             new_symbols = mx.where(active & stay, count, 0)
 
         # Queue the next block of steps before reading whether the last block
