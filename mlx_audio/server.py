@@ -25,6 +25,7 @@ from pathlib import Path
 from typing import Any, Dict, List, Optional
 from urllib.parse import unquote
 
+import miniaudio
 import mlx.core as mx
 import numpy as np
 import uvicorn
@@ -1326,7 +1327,14 @@ def _decode_upload(data: bytes):
 
 async def _read_upload(file: UploadFile):
     data = await file.read()
-    return await asyncio.to_thread(_decode_upload, data)
+    try:
+        return await asyncio.to_thread(_decode_upload, data)
+    except miniaudio.DecodeError as error:
+        raise HTTPException(status_code=400, detail="Invalid audio upload") from error
+    except ValueError as error:
+        if str(error) != "Unable to detect audio format from bytes":
+            raise
+        raise HTTPException(status_code=400, detail="Invalid audio upload") from error
 
 
 @app.post("/v1/audio/transcriptions")
