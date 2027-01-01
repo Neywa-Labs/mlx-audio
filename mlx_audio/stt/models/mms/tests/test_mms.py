@@ -1,9 +1,12 @@
+import dataclasses
+import inspect
 import json
 import tempfile
 import unittest
 from pathlib import Path
 
 import mlx.core as mx
+from mlx.utils import tree_flatten
 from transformers import (
     Wav2Vec2CTCTokenizer,
     Wav2Vec2FeatureExtractor,
@@ -195,6 +198,158 @@ class TestModel(unittest.TestCase):
         mx.eval(logits)
         self.assertEqual(logits.shape[0], 1)
         self.assertEqual(logits.shape[2], 32)
+
+
+class TestLanguage(unittest.TestCase):
+
+    # The vocabularies differ in size, and each adapter below always predicts the
+    # last letter of its own vocabulary.
+    LETTERS = {
+        "eng": "abc",
+        "ara": "ابتثج",
+        "rus": "эюя",
+        "cmn-script_simplified": "的一是不了人",
+        "urd-script_arabic": "پٹ",
+        "urd-script_latin": "xyz",
+    }
+    SPECIAL = ["<pad>", "<s>", "</s>", "<unk>", "|"]
+
+    def _load(self, adapters=None, languages=None, processor=True, flat=False):
+        """Run the load hook on a small checkpoint with MMS's file layout."""
+        languages = list(self.LETTERS) if languages is None else languages
+        adapters = languages if adapters is None else adapters
+        vocab = {
+            name: {
+                token: i
+                for i, token in enumerate(self.SPECIAL + list(self.LETTERS[name]))
+            }
+            for name in languages
+        }
+        base = "eng" if "eng" in languages else languages[0]
+        config = dataclasses.replace(
+            _small_config(),
+            vocab_size=len(vocab[base]),
+            do_stable_layer_norm=True,
+            adapter_attn_dim=4,
+        )
+        model = Model(config)
+        self.adapters = {}
+
+        tmp = tempfile.TemporaryDirectory()
+        self.addCleanup(tmp.cleanup)
+        path = Path(tmp.name)
+
+        for name in languages:
+            size = len(vocab[name])
+            weights = {
+                key: mx.random.normal(value.shape)
+                for key, value in tree_flatten(model.parameters())
+                if ".adapter_layer." in key
+            }
+            weights["lm_head.weight"] = mx.zeros((size, config.hidden_size))
+            weights["lm_head.bias"] = mx.arange(size).astype(mx.float32)
+            self.adapters[name] = weights
+            if name in adapters:
+                mx.save_safetensors(str(path / f"adapter.{name}.safetensors"), weights)
+        # The base weights hold one language too.
+        model.load_weights(list(self.adapters[base].items()), strict=False)
+
+        (path / "vocab.json").write_text(
+            json.dumps(vocab[base] if flat else vocab), encoding="utf-8"
+        )
+        if processor:
+            tokenizer = Wav2Vec2CTCTokenizer(
+                str(path / "vocab.json"), target_lang=None if flat else base
+            )
+            Wav2Vec2Processor(
+                feature_extractor=Wav2Vec2FeatureExtractor(), tokenizer=tokenizer
+            ).save_pretrained(path)
+        model = Model.post_load_hook(model, path)
+        self.assertEqual(model._processor is not None, processor)
+        return model
+
+    def _text(self, model, **kwargs):
+        return model.generate(mx.random.normal((3200,)), **kwargs).text
+
+    def _assert_uses(self, model, name, **kwargs):
+        self.assertEqual(self._text(model, **kwargs), self.LETTERS[name][-1])
+        parameters = dict(tree_flatten(model.parameters()))
+        for key, value in self.adapters[name].items():
+            self.assertTrue(mx.array_equal(parameters[key], value), key)
+
+    def test_switches_language_on_one_model(self):
+        cases = [
+            (None, "eng"),
+            ("ara", "ara"),
+            ("rus", "rus"),
+            ("eng", "eng"),
+            ("urd-script_latin", "urd-script_latin"),
+            ("ara", "ara"),
+            # A request without a language must not inherit the previous one.
+            (None, "eng"),
+            ("ara", "ara"),
+            ("", "eng"),
+        ]
+        for processor in (True, False):
+            model = self._load(processor=processor)
+            for language, name in cases:
+                with self.subTest(processor=processor, language=language):
+                    self._assert_uses(model, name, language=language)
+
+    def test_maps_two_letter_codes(self):
+        model = self._load()
+        for language, name in [
+            ("en", "eng"),
+            ("ar", "ara"),
+            ("RU", "rus"),
+            ("ar-IQ", "ara"),
+            ("ru_RU", "rus"),
+            ("zh", "cmn-script_simplified"),
+        ]:
+            with self.subTest(language=language):
+                self._assert_uses(model, name, language=language)
+
+    def test_unknown_language_is_an_error(self):
+        model = self._load()
+        self._text(model, language="ara")
+        for language in ["xyz", "xx", "Klingon"]:
+            with self.subTest(language=language):
+                with self.assertRaisesRegex(ValueError, language):
+                    self._text(model, language=language)
+        self._assert_uses(model, "ara", language="ara")
+
+    def test_language_with_several_scripts_lists_them(self):
+        model = self._load()
+        with self.assertRaisesRegex(ValueError, "urd-script_arabic, urd-script_latin"):
+            self._text(model, language="ur")
+
+    def test_missing_adapter_file_is_an_error(self):
+        model = self._load(adapters=["eng", "ara"])
+        with self.assertRaisesRegex(ValueError, "adapter.rus.safetensors"):
+            self._text(model, language="rus")
+
+    def test_default_vocabulary_matches_default_adapter(self):
+        model = self._load(adapters=["rus"])
+        self._assert_uses(model, "rus")
+
+    def test_checkpoint_without_adapters_keeps_its_language(self):
+        model = self._load(adapters=[])
+        self._assert_uses(model, "eng")
+        self._assert_uses(model, "eng", language="en")
+        with self.assertRaisesRegex(ValueError, "adapter.ara.safetensors"):
+            self._text(model, language="ar")
+
+    def test_single_language_checkpoint_ignores_language(self):
+        # The CLI sends "en" when --language is not given.
+        for flat in (False, True):
+            with self.subTest(flat=flat):
+                model = self._load(languages=["rus"], flat=flat)
+                self._assert_uses(model, "rus")
+                self._assert_uses(model, "rus", language="en")
+
+    def test_language_is_a_named_parameter(self):
+        # The server forwards only the options that generate() names.
+        self.assertIn("language", inspect.signature(Model.generate).parameters)
 
 
 if __name__ == "__main__":
