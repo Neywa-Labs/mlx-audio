@@ -1,4 +1,6 @@
+import gc
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -651,6 +653,55 @@ class TestBatchedListGeneration(unittest.TestCase):
         )
         self.assertEqual(outputs[1].language, ["French"])
         self.assertEqual(outputs[2].language, ["German"])
+
+    def _generate_recording_windows(self, count, batch_size):
+        """Returns the inputs held in memory at each batched call, and the texts."""
+        model = _make_minimal_model()
+        held = weakref.WeakValueDictionary()
+        windows = []
+
+        def load_audio(path):
+            held[path] = audio = np.full(16000, int(path), dtype=np.float32)
+            return audio
+
+        def decode(chunks, **kwargs):
+            gc.collect()
+            windows.append(sorted(int(path) for path in held))
+            texts = [str(int(audio[0])) for audio, _ in chunks]
+            return texts, [1] * len(chunks), [1] * len(chunks), [True] * len(chunks)
+
+        model._generate_chunks_batched = decode
+        with patch("mlx_audio.stt.utils.load_audio", load_audio):
+            outputs = model.generate(
+                [str(i) for i in range(count)],
+                batch_size=batch_size,
+                language="English",
+            )
+        return windows, [output.text for output in outputs]
+
+    def test_list_is_loaded_and_released_a_window_at_a_time(self):
+        windows, texts = self._generate_recording_windows(count=18, batch_size=2)
+        self.assertEqual(
+            windows, [list(range(8)), list(range(8, 16)), list(range(16, 18))]
+        )
+        self.assertEqual(texts, [str(i) for i in range(18)])
+
+    def test_window_is_limited_by_duration_but_fills_a_batch(self):
+        with patch("mlx_audio.stt.models.qwen3_asr.qwen3_asr._WINDOW_SECONDS", 1):
+            windows, texts = self._generate_recording_windows(count=7, batch_size=3)
+        self.assertEqual(windows, [[0, 1, 2], [3, 4, 5], [6]])
+        self.assertEqual(texts, [str(i) for i in range(7)])
+
+    def test_prefill_step_size_must_be_positive(self):
+        model = _make_minimal_model()
+        audio = np.zeros(16000)
+        for step in (0, -1):
+            for inputs, batch_size in ((audio, 1), ([audio] * 2, 1), ([audio] * 2, 2)):
+                with self.subTest(step=step, batch_size=batch_size):
+                    with self.assertRaisesRegex(ValueError, "prefill_step_size"):
+                        model.generate(
+                            inputs, batch_size=batch_size, prefill_step_size=step
+                        )
 
     def test_list_reports_each_inputs_own_token_scores(self):
         model = _make_minimal_model()

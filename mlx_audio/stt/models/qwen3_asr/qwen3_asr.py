@@ -113,6 +113,12 @@ def _is_latin_letter(char: str) -> bool:
     return char.isalpha() and "LATIN" in unicodedata.name(char, "")
 
 
+# A list of inputs is loaded and decoded a window at a time: enough chunks to
+# group by length, without holding every input's audio in memory.
+_WINDOW_BATCHES = 4
+_WINDOW_SECONDS = 1800.0
+
+
 def _token_scores(pairs: list[tuple[int, float]]) -> dict:
     logprobs = [score for _, score in pairs]
     return {
@@ -1483,6 +1489,8 @@ class Qwen3ASRModel(nn.Module):
             return_logprobs: Include generated token IDs, selected log probabilities
                 and their mean and minimum in non-streaming segments.
         """
+        if prefill_step_size <= 0:
+            raise ValueError("prefill_step_size must be positive")
         if stream and return_logprobs:
             raise ValueError(
                 "Use stream_generate() for streaming token log probabilities"
@@ -1737,28 +1745,16 @@ class Qwen3ASRModel(nn.Module):
         hotwords,
         return_logprobs=False,
     ) -> List[STTOutput]:
-        """Transcribe several inputs, decoding the chunks of all of them together.
+        """Transcribe several inputs, decoding their chunks together.
 
-        Every output reports the time of the whole call, since its chunks were
-        decoded alongside the other inputs' chunks.
+        Inputs are loaded a window at a time and released once decoded. Every
+        output reports the time of its window, since its chunks were decoded
+        alongside the other inputs' chunks.
         """
         from mlx_audio.stt.utils import merge_hotwords
 
         system_prompt = merge_hotwords(system_prompt, hotwords)
-        start_time = time.time()
         self._check_initialized()
-
-        owners, chunks, chunk_languages, chunk_ends = [], [], [], []
-        for index, (audio, language) in enumerate(zip(audios, languages)):
-            language = self._language_name(language)
-            input_chunks, input_ends = self._load_chunks(
-                audio, chunk_duration, min_chunk_duration
-            )
-            owners += [index] * len(input_chunks)
-            chunks += input_chunks
-            chunk_languages += [language] * len(input_chunks)
-            chunk_ends += input_ends
-
         sampler, logits_processors = self._make_sampling(
             temperature,
             top_p,
@@ -1768,37 +1764,62 @@ class Qwen3ASRModel(nn.Module):
             repetition_penalty,
             repetition_context_size,
         )
-        batch_scores = [[] for _ in chunks] if return_logprobs else None
-        texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
-            chunks,
-            max_tokens=max_tokens,
-            sampler=sampler,
-            logits_processors=logits_processors,
-            language=chunk_languages,
-            system_prompt=system_prompt,
-            batch_size=batch_size,
-            verbose=verbose,
-            prefill_step_size=prefill_step_size,
-            token_scores=batch_scores,
-        )
 
-        results = [[] for _ in audios]
-        for i, (owner, (_, offset_sec)) in enumerate(zip(owners, chunks)):
-            if processed[i]:
-                scores = batch_scores[i] if return_logprobs else None
-                results[owner].append(
-                    (
-                        texts[i],
-                        chunk_languages[i],
-                        offset_sec,
-                        chunk_ends[i],
-                        prompt_toks[i],
-                        gen_toks[i],
-                        scores,
-                    )
+        outputs = []
+        while len(outputs) < len(audios):
+            start_time = time.time()
+            window, chunks, languages_by_chunk, seconds = [], [], [], 0.0
+            for index in range(len(outputs), len(audios)):
+                language = self._language_name(languages[index])
+                input_chunks, ends = self._load_chunks(
+                    audios[index], chunk_duration, min_chunk_duration
                 )
-        elapsed = time.time() - start_time
-        return [self._chunk_output(rows, elapsed) for rows in results]
+                window.append((language, [offset for _, offset in input_chunks], ends))
+                chunks += input_chunks
+                languages_by_chunk += [language] * len(input_chunks)
+                seconds += ends[-1]
+                del input_chunks
+                if len(chunks) >= _WINDOW_BATCHES * batch_size or (
+                    len(chunks) >= batch_size and seconds >= _WINDOW_SECONDS
+                ):
+                    break
+
+            scores = [[] for _ in chunks] if return_logprobs else [None] * len(chunks)
+            texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
+                chunks,
+                max_tokens=max_tokens,
+                sampler=sampler,
+                logits_processors=logits_processors,
+                language=languages_by_chunk,
+                system_prompt=system_prompt,
+                batch_size=batch_size,
+                verbose=verbose,
+                prefill_step_size=prefill_step_size,
+                token_scores=scores if return_logprobs else None,
+            )
+            # Release this window's audio before the next one is loaded.
+            del chunks
+
+            elapsed = time.time() - start_time
+            rows = zip(texts, prompt_toks, gen_toks, scores, processed)
+            for language, offsets, ends in window:
+                results = []
+                for offset, end in zip(offsets, ends):
+                    text, prompt_tokens, gen_tokens, row_scores, done = next(rows)
+                    if done:
+                        results.append(
+                            (
+                                text,
+                                language,
+                                offset,
+                                end,
+                                prompt_tokens,
+                                gen_tokens,
+                                row_scores,
+                            )
+                        )
+                outputs.append(self._chunk_output(results, elapsed))
+        return outputs
 
     def _check_initialized(self):
         if not hasattr(self, "_tokenizer") or not hasattr(self, "_feature_extractor"):
