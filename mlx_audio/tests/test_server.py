@@ -715,6 +715,25 @@ def test_stt_transcriptions_bad_model_returns_404(client, mock_model_provider):
 
 
 @pytest.mark.parametrize("endpoint", ["transcriptions", "separations"])
+@pytest.mark.parametrize("data", [b"", b"not audio", b"RIFF\x24\x00\x00\x00WAVEfmt "])
+def test_invalid_audio_upload_returns_400(endpoint, data, monkeypatch):
+    preflight = AsyncMock()
+    broker = MagicMock()
+    monkeypatch.setattr(server, "_preflight_model_load", preflight)
+    monkeypatch.setattr(server, "get_inference_broker", broker)
+    with TestClient(app, raise_server_exceptions=False) as client:
+        response = client.post(
+            f"/v1/audio/{endpoint}",
+            files={"file": ("clip.wav", data, "audio/wav")},
+            data={"model": "probe"},
+        )
+    assert response.status_code == 400
+    assert response.json() == {"detail": "Invalid audio upload"}
+    preflight.assert_not_called()
+    broker.assert_not_called()
+
+
+@pytest.mark.parametrize("endpoint", ["transcriptions", "separations"])
 async def test_server_responds_during_upload_decode(endpoint, monkeypatch):
     loop = asyncio.get_running_loop()
     started = asyncio.Event()
