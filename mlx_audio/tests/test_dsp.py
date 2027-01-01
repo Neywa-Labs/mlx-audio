@@ -468,6 +468,27 @@ def test_chunked_resample_stops_at_max_output_frames(orig, known_length):
         assert consumed <= 20
 
 
+def test_chunked_resample_same_rate_skips_empty_and_validates_shape():
+    from mlx_audio.resample import resample_audio_chunks
+
+    first = np.ones((4, 2), dtype=np.float32)
+    second = np.full((4, 2), 2.0, dtype=np.float32)
+    chunks = [
+        first,
+        np.empty((0,), dtype=np.float32),
+        np.empty((0, 2), dtype=np.float32),
+        second,
+    ]
+
+    actual = resample_audio_chunks(chunks, 16000, 16000, None)
+    np.testing.assert_array_equal(actual, np.concatenate((first, second), axis=0))
+
+    with pytest.raises(ValueError, match="matching shapes"):
+        resample_audio_chunks(
+            [first, np.ones((4, 3), dtype=np.float32)], 16000, 16000, None
+        )
+
+
 def test_integrated_loudness_validation_matches_previous_behavior():
     """Verify the public helper keeps the old validation semantics."""
     from mlx_audio.dsp import integrated_loudness
