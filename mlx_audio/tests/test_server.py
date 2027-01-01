@@ -831,6 +831,36 @@ def test_stt_transcriptions(client, mock_model_provider):
     assert mock_stt_model.generate.call_args[0][0].startswith("/tmp/")
 
 
+def test_stt_transcriptions_keep_moss_single_pass(
+    client, mock_model_provider, monkeypatch
+):
+    from mlx_audio.stt.models.base import STTOutput
+    from mlx_audio.stt.models.moss_transcribe_diarize.moss_transcribe_diarize import (
+        Model,
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        Model,
+        "_generate_once",
+        lambda self, audio, **kwargs: calls.append("once") or STTOutput(text="hello"),
+    )
+    mock_model_provider.load_model = MagicMock(return_value=Model.__new__(Model))
+
+    buffer = io.BytesIO()
+    audio_write(buffer, np.zeros(1600, dtype=np.float32), 16000, format="wav")
+    buffer.seek(0)
+
+    response = client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("test.wav", buffer, "audio/wav")},
+        data={"model": "moss"},
+    )
+
+    assert response.status_code == 200
+    assert calls == ["once"]
+
+
 @pytest.mark.parametrize("filename", ["test.m4a", "test.aac", "test.caf", "test.mp4"])
 def test_stt_transcriptions_accepts_non_writable_upload_extensions(
     client, mock_model_provider, filename
