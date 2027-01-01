@@ -2,7 +2,6 @@
 
 import math
 import time
-import unicodedata
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -13,7 +12,7 @@ import numpy as np
 from tqdm import tqdm
 
 from mlx_audio.lm.models.base import create_attention_mask, scaled_dot_product_attention
-from mlx_audio.stt.models.base import STTOutput
+from mlx_audio.stt.models.base import STTOutput, join_chunk_texts
 
 from .config import AudioEncoderConfig, ModelConfig, TextConfig
 
@@ -84,9 +83,6 @@ _LANGUAGE_CODES = {
     "zh": "Chinese",
 }
 
-# Languages written without spaces between words.
-_NO_SPACE_LANGUAGES = {"Chinese", "Cantonese", "Japanese"}
-
 
 def normalize_language(
     language: Optional[str], supported: Optional[List[str]] = None
@@ -109,10 +105,6 @@ def normalize_language(
     return _LANGUAGE_CODES.get(subtags[0], language)
 
 
-def _is_latin_letter(char: str) -> bool:
-    return char.isalpha() and "LATIN" in unicodedata.name(char, "")
-
-
 def _token_scores(pairs: list[tuple[int, float]]) -> dict:
     logprobs = [score for _, score in pairs]
     return {
@@ -121,27 +113,6 @@ def _token_scores(pairs: list[tuple[int, float]]) -> dict:
         "avg_logprob": sum(logprobs) / len(logprobs) if logprobs else None,
         "min_logprob": min(logprobs, default=None),
     }
-
-
-def _join_chunk_texts(texts: List[str], languages: List[Optional[str]]) -> str:
-    """Join chunks, preserving spaces between Latin words even in CJK speech."""
-    out = ""
-    prev_language = None
-    for text, language in zip(texts, languages):
-        text = text.strip()
-        if not text:
-            continue
-        if out:
-            cjk_boundary = (
-                prev_language in _NO_SPACE_LANGUAGES or language in _NO_SPACE_LANGUAGES
-            )
-            if not cjk_boundary or (
-                _is_latin_letter(out[-1]) and _is_latin_letter(text[0])
-            ):
-                out += " "
-        out += text
-        prev_language = language
-    return out
 
 
 def split_audio_into_chunks(
@@ -1682,7 +1653,7 @@ class Qwen3ASRModel(nn.Module):
         end_time = time.time()
 
         # Combine transcriptions
-        full_text = _join_chunk_texts(
+        full_text = join_chunk_texts(
             all_texts, [segment["language"] for segment in segments]
         )
 

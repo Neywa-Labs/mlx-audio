@@ -470,6 +470,55 @@ def _default_stt_max_tokens(signature: inspect.Signature) -> int:
     return _STT_MIN_DEFAULT_MAX_TOKENS
 
 
+class _BufferedTranscription:
+    """Collect streamed text and the metadata covering the whole transcript."""
+
+    def __init__(self):
+        self.deltas: list[str] = []
+        self.chunks: list[str] = []
+        self.languages: list[str | None] = []
+        self.untimed_text = False
+        self.metadata: dict[str, Any] = {}
+
+    def add(self, record: dict) -> None:
+        # Keep the first start and the latest known values. Untimed deltas
+        # and empty final events must not erase previously reported metadata.
+        if self.metadata.get("start") is None and "start" in record:
+            self.metadata["start"] = record["start"]
+        for key in ("end", "language", "is_final"):
+            if key in record and (record[key] is not None or key not in self.metadata):
+                self.metadata[key] = record[key]
+
+        start, end = record.get("start"), record.get("end")
+        if text := record.get("text"):
+            self.deltas.append(text)
+            self.untimed_text = start is None and end is None
+        elif (
+            self.untimed_text
+            and start is not None
+            and end is not None
+            and not record.get("is_final")
+        ):
+            # Qwen3-ASR emits untimed tokens followed by an empty timed
+            # boundary between windows. Leave the last window in deltas so
+            # a single window retains its original whitespace.
+            self.chunks.append("".join(self.deltas))
+            self.languages.append(self.metadata.get("language"))
+            self.deltas.clear()
+            self.untimed_text = False
+
+    def result(self) -> dict:
+        text = "".join(self.deltas)
+        if self.chunks:
+            from mlx_audio.stt.models.base import join_chunk_texts
+
+            text = join_chunk_texts(
+                [*self.chunks, text],
+                [*self.languages, self.metadata.get("language")],
+            )
+        return {"text": text, **self.metadata}
+
+
 class STTExecutionAdapter(BaseModelExecutionAdapter):
     def run_serial(self, request: InferenceRequest) -> None:
         payload: TranscriptionTaskPayload = request.payload
@@ -532,7 +581,7 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
                         }
                     request.emit_data(json.dumps(sanitize_for_json(chunk_data)) + "\n")
             elif not request.cancel_event.is_set():
-                request.emit_data(json.dumps(sanitize_for_json(result)) + "\n")
+                request.emit_result(json.dumps(sanitize_for_json(result)) + "\n")
 
         request.emit_done()
 
@@ -1363,10 +1412,10 @@ async def stt_transcriptions(
 
     * ``text`` -- ``text/plain`` body with the final transcript only.
     * ``json`` -- ``application/json`` body shaped ``{"text": "..."}``.
-    * ``verbose_json`` -- ``application/json`` body with the full payload
-      from the underlying model (``text``, ``segments``, ``language``,
-      ...). Request ``timestamp_granularities[]=word`` for top-level
-      ``words`` when the model supplies word timings.
+    * ``verbose_json`` -- the full batch payload, or the joined transcript
+      and available timing, language, and final status for a stream.
+      Request ``timestamp_granularities[]=word`` for top-level ``words``
+      when the model supplies word timings.
 
     See https://platform.openai.com/docs/api-reference/audio/createTranscription
     """
@@ -1413,7 +1462,7 @@ async def stt_transcriptions(
 
     if response_format in ("text", "json", "verbose_json"):
         full: Optional[dict] = None
-        accumulated = ""
+        buffered = _BufferedTranscription()
         try:
             while True:
                 chunk = await _next_inference_chunk(handle)
@@ -1432,17 +1481,15 @@ async def stt_transcriptions(
                         obj = json.loads(raw)
                     except Exception:
                         continue
-                    if isinstance(obj, dict) and (
-                        "segments" in obj or "language" in obj
-                    ):
+                    if chunk.final and isinstance(obj, dict):
                         full = obj
                     elif isinstance(obj, dict) and "text" in obj:
-                        accumulated += obj.get("text") or ""
+                        buffered.add(obj)
         finally:
             handle.cancel()
 
         if full is None:
-            full = {"text": accumulated}
+            full = buffered.result()
 
         if response_format == "text":
             return PlainTextResponse((full.get("text") or "").strip())

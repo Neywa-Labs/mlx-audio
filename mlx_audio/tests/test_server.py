@@ -1023,6 +1023,241 @@ def test_stt_transcriptions_default_format_preserves_ndjson(
         _json.loads(line)
 
 
+class _FakeStreamResult:
+    """Record shaped like the StreamingResult dataclasses streaming STT
+    models yield: delta text plus language/timing metadata."""
+
+    def __init__(
+        self,
+        text,
+        *,
+        is_final=False,
+        language=None,
+        start_time=None,
+        end_time=None,
+    ):
+        self.text = text
+        self.is_final = is_final
+        self.language = language
+        self.start_time = start_time
+        self.end_time = end_time
+
+
+def _post_streamed_transcription(client, mock_model_provider, chunks, *, data):
+    """POST a transcription whose model streams structured delta records.
+
+    The fake mirrors Qwen3-ASR: ``generate(stream=True)`` returns an iterator
+    of per-token text deltas followed by an empty chunk-final record, each
+    carrying the detected ``language``.
+    """
+
+    def generate(audio, *, stream=False, language=None, max_tokens=8192, **kwargs):
+        if stream:
+            return iter(chunks)
+        return {"text": "".join(c.text for c in chunks), "language": "en"}
+
+    mock_stt_model = MagicMock()
+    mock_stt_model.generate = generate
+    mock_model_provider.load_model = MagicMock(return_value=mock_stt_model)
+
+    return client.post(
+        "/v1/audio/transcriptions",
+        files={"file": ("test.mp3", _make_transcription_audio_buffer(), "audio/mp3")},
+        data={"model": "test_stt_model", **data},
+    )
+
+
+def _delta_stream_chunks():
+    """Qwen3-ASR-style records: two text deltas then an empty final event."""
+    return [
+        _FakeStreamResult("hello", language="en"),
+        _FakeStreamResult(" world", language="en"),
+        _FakeStreamResult(
+            "", is_final=True, language="en", start_time=0.0, end_time=1.0
+        ),
+    ]
+
+
+@pytest.mark.parametrize("response_format", ["text", "json", "verbose_json"])
+def test_stt_transcriptions_streamed_deltas_buffered_formats(
+    client, mock_model_provider, response_format
+):
+    """stream=true + a buffered response_format must join streamed deltas.
+
+    Regression: every structured chunk carries a ``language`` key (even when
+    null), which the collector treated as proof of a complete result, so the
+    empty end-of-stream record overwrote the accumulated transcript.
+    """
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        _delta_stream_chunks(),
+        data={"stream": "true", "response_format": response_format},
+    )
+    assert response.status_code == 200
+    if response_format == "text":
+        assert response.text == "hello world"
+    elif response_format == "json":
+        assert response.json() == {"text": "hello world"}
+    else:
+        assert response.json() == {
+            "text": "hello world",
+            "start": 0.0,
+            "end": 1.0,
+            "is_final": True,
+            "language": "en",
+        }
+
+
+def test_stt_streamed_verbose_json_preserves_whisper_metadata(
+    client, mock_model_provider
+):
+    """A timed Whisper result already contains the entire transcript."""
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult(
+                " Hello.", is_final=True, language="en", start_time=0.02, end_time=1.5
+            )
+        ],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "text": " Hello.",
+        "start": 0.02,
+        "end": 1.5,
+        "is_final": True,
+        "language": "en",
+    }
+
+
+def test_stt_streamed_verbose_json_spans_timed_deltas(client, mock_model_provider):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult("hel", language="en", start_time=0.0, end_time=0.5),
+            _FakeStreamResult("", start_time=0.5, end_time=0.6),
+            _FakeStreamResult("lo", start_time=0.6, end_time=1.0),
+            _FakeStreamResult("!", is_final=True),
+        ],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {
+        "text": "hello!",
+        "start": 0.0,
+        "end": 1.0,
+        "is_final": True,
+        "language": "en",
+    }
+
+
+def test_stt_streamed_verbose_json_string_deltas(client, mock_model_provider):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        ["hel", "lo"],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json() == {"text": "hello"}
+
+
+def test_stt_streamed_single_window_preserves_whitespace(client, mock_model_provider):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult(" Hello."),
+            _FakeStreamResult("", start_time=0, end_time=1, is_final=True),
+        ],
+        data={"stream": "true", "response_format": "verbose_json"},
+    )
+    assert response.status_code == 200
+    assert response.json()["text"] == " Hello."
+
+
+@pytest.mark.parametrize("response_format", ["text", "json", "verbose_json"])
+def test_stt_streamed_qwen_audio_chunks(client, mock_model_provider, response_format):
+    """Join tokens verbatim within a window and separate independent windows."""
+    from mlx_audio.stt.models.qwen3_asr import StreamingResult
+
+    records = [
+        StreamingResult("A s", False, None, None, "English"),
+        StreamingResult("ong.", False, None, None, "English"),
+        StreamingResult("", False, 0.0, 4.0, "English"),
+        StreamingResult("Out", False, None, None, "English"),
+        StreamingResult("side.", False, None, None, "English"),
+        StreamingResult("", True, 4.0, 9.0, "English"),
+    ]
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        records,
+        data={"stream": "true", "response_format": response_format},
+    )
+    assert response.status_code == 200
+    expected = "A song. Outside."
+    if response_format == "text":
+        assert response.text == expected
+    elif response_format == "json":
+        assert response.json() == {"text": expected}
+    else:
+        assert response.json() == {
+            "text": expected,
+            "start": 0.0,
+            "end": 9.0,
+            "is_final": True,
+            "language": "English",
+        }
+
+
+@pytest.mark.parametrize(
+    "language, first, second, expected",
+    [
+        ("Chinese", "你", "好", "你好"),
+        ("Japanese", "おは", "よう", "おはよう"),
+        ("Chinese", "New", "York", "New York"),
+        ("English", "One ", " two", "One two"),
+    ],
+)
+def test_stt_streamed_chunk_spacing(
+    client, mock_model_provider, language, first, second, expected
+):
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        [
+            _FakeStreamResult(first, language=language),
+            _FakeStreamResult("", start_time=0, end_time=1, language=language),
+            _FakeStreamResult(second, language=language),
+        ],
+        data={"stream": "true", "response_format": "text"},
+    )
+    assert response.status_code == 200
+    assert response.text == expected
+
+
+def test_stt_transcriptions_streamed_deltas_keep_ndjson_wire(
+    client, mock_model_provider
+):
+    """The native ndjson stream still forwards each model record unchanged."""
+    response = _post_streamed_transcription(
+        client,
+        mock_model_provider,
+        _delta_stream_chunks(),
+        data={"stream": "true"},
+    )
+    assert response.status_code == 200
+    assert response.headers["content-type"].startswith("application/x-ndjson")
+    records = [json.loads(line) for line in response.text.splitlines() if line.strip()]
+    assert [r["text"] for r in records] == ["hello", " world", ""]
+    assert all("language" in r for r in records)
+
+
 # ---------------------------------------------------------------------------
 # WebSocket realtime streaming tests
 # ---------------------------------------------------------------------------
