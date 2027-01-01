@@ -97,11 +97,15 @@ def resample_audio_chunks(
         frames = first.shape[0]
         while num_input_frames is None or frames < num_input_frames:
             try:
-                chunk = next(chunk_iter)
+                part = np.asarray(next(chunk_iter), dtype=np.float32)
             except StopIteration:
                 break
-            parts.append(np.asarray(chunk, dtype=np.float32))
-            frames += parts[-1].shape[0]
+            if part.shape[0] == 0:
+                continue
+            if part.shape[1:] != trailing_shape:
+                raise ValueError("all audio chunks must have matching shapes")
+            parts.append(part)
+            frames += part.shape[0]
         return np.concatenate(parts, axis=0)[:num_input_frames]
 
     up, down, fir = _polyphase_filter(orig_sample_rate, sample_rate)
