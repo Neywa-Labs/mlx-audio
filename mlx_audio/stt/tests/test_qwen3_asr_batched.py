@@ -1,4 +1,6 @@
+import gc
 import unittest
+import weakref
 from types import SimpleNamespace
 from unittest.mock import Mock, patch
 
@@ -7,9 +9,15 @@ import mlx.nn as nn
 import numpy as np
 
 from mlx_audio.lm.generate import generate_step
+from mlx_audio.lm.models.cache import BatchKVCache
 from mlx_audio.lm.sample_utils import apply_top_p, make_logits_processors, make_sampler
 from mlx_audio.stt.models.base import STTOutput
-from mlx_audio.stt.models.qwen3_asr.qwen3_asr import Qwen3ASRModel, _rope_safe
+from mlx_audio.stt.models.qwen3_asr.config import TextConfig
+from mlx_audio.stt.models.qwen3_asr.qwen3_asr import (
+    Qwen3ASRModel,
+    TextModel,
+    _rope_safe,
+)
 
 
 class _FakeTokenizer:
@@ -395,6 +403,337 @@ class TestBatchedGeneration(unittest.TestCase):
         )
 
 
+def _make_tiny_text_model():
+    """A real, randomly initialized Qwen3 text decoder behind fake audio stages.
+
+    A chunk's audio is ``np.full(n, row)``: its prompt has n positions and
+    embeddings that depend on the row, as a real prompt depends on its audio.
+    """
+    mx.random.seed(0)
+    config = TextConfig(
+        vocab_size=128,
+        hidden_size=32,
+        intermediate_size=64,
+        num_hidden_layers=2,
+        num_attention_heads=4,
+        num_key_value_heads=2,
+        head_dim=8,
+    )
+    model = Qwen3ASRModel.__new__(Qwen3ASRModel)
+    model.config = SimpleNamespace(text_config=config)
+    model._tokenizer = _FakeTokenizer()
+    model._feature_extractor = object()
+    model.model = TextModel(config)
+    model.lm_head = None
+    table = mx.random.normal((64, config.hidden_size))
+    model._preprocess_audio = lambda audio: (mx.array(audio), None, len(audio))
+    model.get_audio_features = lambda features, mask: features
+    model._build_prompt = lambda n, language, system_prompt: mx.zeros(
+        (1, n), dtype=mx.int32
+    )
+    model._build_inputs_embeds = lambda ids, audio: (
+        table[: ids.shape[1]] * (1.0 + audio[0])
+    )[None]
+    return model
+
+
+class TestBatchedRowsMatchSingleRows(unittest.TestCase):
+    def setUp(self):
+        self.device = mx.default_device()
+        # The CPU keeps batched and single-row matmuls bit-identical.
+        mx.set_default_device(mx.cpu)
+
+    def tearDown(self):
+        mx.set_default_device(self.device)
+
+    def decode(self, model, chunks, batch_size):
+        texts, gen_tokens, prompt_tokens, _ = model._generate_chunks_batched(
+            chunks,
+            max_tokens=12,
+            sampler=make_sampler(temp=0),
+            logits_processors=None,
+            language="en",
+            system_prompt=None,
+            batch_size=batch_size,
+            verbose=False,
+        )
+        return texts, gen_tokens, prompt_tokens
+
+    def test_rows_of_different_lengths_decode_as_if_alone(self):
+        model = _make_tiny_text_model()
+        lengths = [5, 17, 9, 30, 2]
+        chunks = [
+            (np.full(n, row, dtype=np.float32), 0.0) for row, n in enumerate(lengths)
+        ]
+
+        alone = [self.decode(model, [chunk], 1) for chunk in chunks]
+        texts, gen_tokens, prompt_tokens = self.decode(model, chunks, 5)
+
+        self.assertEqual(texts, [text[0] for text, _, _ in alone])
+        self.assertEqual(gen_tokens, [tokens[0] for _, tokens, _ in alone])
+        self.assertEqual(prompt_tokens, lengths)
+        self.assertTrue(any(texts), "the tiny model should emit some tokens")
+
+    def test_scores_stay_with_their_row(self):
+        model = _make_tiny_text_model()
+        # A different token is EOS at each length, so rows finish at different
+        # steps and the batch is reordered and filtered along the way.
+        model._eos_token_ids = lambda: set(range(0, 128, 7))
+        chunks = [
+            (np.full(n, row, dtype=np.float32), 0.0)
+            for row, n in enumerate([5, 17, 9, 30, 2])
+        ]
+
+        def scores(chunks, batch_size):
+            rows = [[] for _ in chunks]
+            model._generate_chunks_batched(
+                chunks,
+                max_tokens=12,
+                sampler=make_sampler(temp=0),
+                logits_processors=None,
+                language="en",
+                system_prompt=None,
+                batch_size=batch_size,
+                verbose=False,
+                token_scores=rows,
+            )
+            return rows
+
+        alone = [scores([chunk], 1)[0] for chunk in chunks]
+        together = scores(chunks, 5)
+        self.assertGreater(len({len(row) for row in alone}), 1)
+        for row, expected in zip(together, alone):
+            self.assertEqual([t for t, _ in row], [t for t, _ in expected])
+            np.testing.assert_allclose(
+                [score for _, score in row], [score for _, score in expected], atol=1e-4
+            )
+
+    def test_prefill_allocates_the_cache_once(self):
+        # A cache grown piece by piece leaves each outgrown buffer in MLX's
+        # buffer cache.
+        model = _make_tiny_text_model()
+        chunks = [
+            (np.full(n, row, dtype=np.float32), 0.0) for row, n in enumerate([40, 23])
+        ]
+        update = BatchKVCache.update_and_fetch
+        caches = {}
+        prefill_sizes = []
+
+        def record(cache, keys, values):
+            result = update(cache, keys, values)
+            caches[id(cache)] = cache
+            if keys.shape[2] > 1:
+                prefill_sizes.append(cache.keys.shape[2])
+            return result
+
+        with (
+            patch.object(BatchKVCache, "step", 16),
+            patch.object(BatchKVCache, "update_and_fetch", record),
+        ):
+            texts, _, _, _ = model._generate_chunks_batched(
+                chunks,
+                max_tokens=12,
+                sampler=make_sampler(temp=0),
+                logits_processors=None,
+                language="en",
+                system_prompt=None,
+                batch_size=2,
+                verbose=False,
+                prefill_step_size=8,
+            )
+            decode_steps = {cache.step for cache in caches.values()}
+
+        # 40 positions round up to 48; decode grows in the usual steps again.
+        self.assertEqual(set(prefill_sizes), {48})
+        self.assertEqual(decode_steps, {16})
+        self.assertEqual(texts, self.decode(model, chunks, 2)[0])
+
+    def test_finished_rows_leave_the_batch(self):
+        model = _make_minimal_model()
+        batch_rows = []
+
+        def forward(embeds, cache):
+            batch_rows.append(embeds.shape[0])
+            return mx.zeros((embeds.shape[0], 1, 128))
+
+        model._forward_with_embeds = forward
+        # Each step is queued before the previous one is read, so a row's EOS
+        # is seen one step later; the value sampled for it then is unused (0).
+        outputs = iter(
+            [[10, 20, 30], [11, 99, 31], [12, 0, 32], [99, 33], [0, 34], [99], [0]]
+        )
+        texts, gen_tokens, _, _ = model._generate_chunks_batched(
+            [(np.zeros(4), 0.0)] * 3,
+            max_tokens=8,
+            sampler=lambda logprobs: mx.array(next(outputs)),
+            logits_processors=None,
+            language="en",
+            system_prompt=None,
+            batch_size=3,
+            verbose=False,
+        )
+
+        self.assertEqual(texts, ["10 11 12", "20", "30 31 32 33 34"])
+        self.assertEqual(gen_tokens, [3, 1, 5])
+        self.assertEqual(batch_rows, [3, 3, 2, 2, 1, 1])
+
+    def test_groups_are_formed_by_length_and_results_keep_input_order(self):
+        model = _make_minimal_model()
+        groups = []
+
+        def decode_rows(audios, languages, **kwargs):
+            groups.append([len(audio) for audio in audios])
+            lengths = [len(audio) for audio in audios]
+            return [[n] for n in lengths], lengths, None
+
+        model._decode_rows = decode_rows
+        lengths = [1, 5, 3, 4]
+        texts, _, prompt_tokens, processed = model._generate_chunks_batched(
+            [(np.zeros(n), 0.0) for n in lengths],
+            max_tokens=4,
+            sampler=None,
+            logits_processors=None,
+            language=["en", "fr", "de", "it"],
+            system_prompt=None,
+            batch_size=2,
+            verbose=False,
+        )
+
+        self.assertEqual(groups, [[5, 4], [3, 1]])
+        self.assertEqual(texts, ["1", "5", "3", "4"])
+        self.assertEqual(prompt_tokens, lengths)
+        self.assertEqual(processed, [True] * 4)
+
+    def test_language_list_must_match_chunks(self):
+        model = _make_minimal_model()
+        with self.assertRaisesRegex(ValueError, "one item per chunk"):
+            model._generate_chunks_batched(
+                [(np.zeros(4), 0.0)] * 2,
+                max_tokens=4,
+                sampler=None,
+                logits_processors=None,
+                language=["en"],
+                system_prompt=None,
+                batch_size=2,
+                verbose=False,
+            )
+
+
+class TestBatchedListGeneration(unittest.TestCase):
+    def test_list_chunks_are_decoded_together(self):
+        model = _make_minimal_model()
+        model._generate_chunks_batched = Mock(
+            return_value=(
+                ["a", "b", "language French<asr_text>c", "d"],
+                [1, 2, 3, 4],
+                [5, 5, 5, 5],
+                [True] * 4,
+            )
+        )
+
+        outputs = model.generate(
+            [np.zeros(32000), np.zeros(16000), np.zeros(16000)],
+            batch_size=4,
+            chunk_duration=1,
+            min_chunk_duration=1,
+            language=["English", None, "German"],
+        )
+
+        model._generate_chunks_batched.assert_called_once()
+        call = model._generate_chunks_batched.call_args
+        self.assertEqual(len(call.args[0]), 4)
+        self.assertEqual(
+            call.kwargs["language"], ["English", "English", None, "German"]
+        )
+        self.assertEqual(call.kwargs["batch_size"], 4)
+        self.assertEqual([output.text for output in outputs], ["a b", "c", "d"])
+        self.assertEqual(outputs[0].generation_tokens, 3)
+        self.assertEqual(
+            [segment["start"] for segment in outputs[0].segments], [0.0, 1.0]
+        )
+        self.assertEqual(outputs[1].language, ["French"])
+        self.assertEqual(outputs[2].language, ["German"])
+
+    def _generate_recording_windows(self, count, batch_size):
+        """Returns the inputs held in memory at each batched call, and the texts."""
+        model = _make_minimal_model()
+        held = weakref.WeakValueDictionary()
+        windows = []
+
+        def load_audio(path):
+            held[path] = audio = np.full(16000, int(path), dtype=np.float32)
+            return audio
+
+        def decode(chunks, **kwargs):
+            gc.collect()
+            windows.append(sorted(int(path) for path in held))
+            texts = [str(int(audio[0])) for audio, _ in chunks]
+            return texts, [1] * len(chunks), [1] * len(chunks), [True] * len(chunks)
+
+        model._generate_chunks_batched = decode
+        with patch("mlx_audio.stt.utils.load_audio", load_audio):
+            outputs = model.generate(
+                [str(i) for i in range(count)],
+                batch_size=batch_size,
+                language="English",
+            )
+        return windows, [output.text for output in outputs]
+
+    def test_list_is_loaded_and_released_a_window_at_a_time(self):
+        windows, texts = self._generate_recording_windows(count=18, batch_size=2)
+        self.assertEqual(
+            windows, [list(range(8)), list(range(8, 16)), list(range(16, 18))]
+        )
+        self.assertEqual(texts, [str(i) for i in range(18)])
+
+    def test_window_is_limited_by_duration_but_fills_a_batch(self):
+        with patch("mlx_audio.stt.models.qwen3_asr.qwen3_asr._WINDOW_SECONDS", 1):
+            windows, texts = self._generate_recording_windows(count=7, batch_size=3)
+        self.assertEqual(windows, [[0, 1, 2], [3, 4, 5], [6]])
+        self.assertEqual(texts, [str(i) for i in range(7)])
+
+    def test_prefill_step_size_must_be_positive(self):
+        model = _make_minimal_model()
+        audio = np.zeros(16000)
+        for step in (0, -1):
+            for inputs, batch_size in ((audio, 1), ([audio] * 2, 1), ([audio] * 2, 2)):
+                with self.subTest(step=step, batch_size=batch_size):
+                    with self.assertRaisesRegex(ValueError, "prefill_step_size"):
+                        model.generate(
+                            inputs, batch_size=batch_size, prefill_step_size=step
+                        )
+
+    def test_list_reports_each_inputs_own_token_scores(self):
+        model = _make_minimal_model()
+
+        def decode_rows(audios, languages, *, return_scores, **kwargs):
+            lengths = [len(audio) // 16000 for audio in audios]
+            self.assertTrue(return_scores)
+            return [[n] for n in lengths], lengths, [[-float(n)] for n in lengths]
+
+        model._decode_rows = decode_rows
+        outputs = model.generate(
+            [np.zeros(16000), np.zeros(48000), np.zeros(32000)],
+            batch_size=2,
+            language="English",
+            return_logprobs=True,
+        )
+
+        segments = [output.segments[0] for output in outputs]
+        self.assertEqual([s["token_ids"] for s in segments], [[1], [3], [2]])
+        self.assertEqual([s["avg_logprob"] for s in segments], [-1.0, -3.0, -2.0])
+
+    def test_batch_size_one_keeps_one_input_at_a_time(self):
+        model = _make_minimal_model()
+        model._generate_chunks_batched = Mock()
+        model._generate_single_chunk = Mock(return_value=("x", 1, 1))
+
+        outputs = model.generate([np.zeros(16000), np.zeros(16000)], language="en")
+
+        self.assertEqual([output.text for output in outputs], ["x", "x"])
+        model._generate_chunks_batched.assert_not_called()
+
+
 class TestStreamingTimestamps(unittest.TestCase):
     def make_minimal_model(self):
         model = Qwen3ASRModel.__new__(Qwen3ASRModel)
@@ -682,7 +1021,9 @@ class TestPerChunkLanguage(unittest.TestCase):
             language=None,
         )
 
-        self.assertIsNone(model._generate_chunks_batched.call_args.kwargs["language"])
+        self.assertEqual(
+            model._generate_chunks_batched.call_args.kwargs["language"], [None, None]
+        )
         self.assertEqual(
             [segment["language"] for segment in out.segments], [None, "English"]
         )

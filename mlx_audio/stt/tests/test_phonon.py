@@ -3,6 +3,7 @@ import io
 import json
 import tarfile
 from pathlib import Path
+from types import SimpleNamespace
 
 import mlx.core as mx
 import numpy as np
@@ -172,6 +173,40 @@ def test_no_metal_phonon_decoder_smoke(monkeypatch):
     mx.eval(out)
     assert out.shape == (2, 3, 128)
     assert bool(mx.all(mx.isfinite(out)))
+
+
+def test_repetition_penalty_sees_the_same_history_alone_and_in_a_batch():
+    model = PhononASRModel(_tiny_config())
+    model._tokenizer = SimpleNamespace(
+        decode=lambda ids, **_: " ".join(map(str, ids)), eos_token_id=127
+    )
+    model._feature_extractor = object()
+    prompt = mx.array([[5, 6, 7, 8]])
+    model._preprocess_audio = lambda audio: (mx.zeros((1, 1)), None, 1)
+    model.get_audio_features = lambda features, mask: features
+    model._build_prompt = lambda *args: prompt
+    model._build_inputs_embeds = lambda ids, audio: model.model.embed_tokens(ids)
+
+    histories = []
+
+    def processor(tokens, logits):
+        histories.append(tokens.tolist())
+        return logits
+
+    options = dict(
+        max_tokens=1,
+        sampler=lambda logprobs: mx.argmax(logprobs, axis=-1),
+        logits_processors=[processor],
+        language="English",
+        system_prompt=None,
+        verbose=False,
+    )
+    audio = np.zeros(16000, dtype=np.float32)
+    model._generate_single_chunk(audio, **options)
+    alone, histories[:] = histories[0], []
+    model._generate_chunks_batched([(audio, 0.0)], batch_size=1, **options)
+
+    assert alone == histories[0] == [8]
 
 
 def test_base5_unpack_reconstructs_five_values():

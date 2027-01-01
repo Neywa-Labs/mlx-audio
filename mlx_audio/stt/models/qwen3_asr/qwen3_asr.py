@@ -113,6 +113,12 @@ def _is_latin_letter(char: str) -> bool:
     return char.isalpha() and "LATIN" in unicodedata.name(char, "")
 
 
+# A list of inputs is loaded and decoded a window at a time: enough chunks to
+# group by length, without holding every input's audio in memory.
+_WINDOW_BATCHES = 4
+_WINDOW_SECONDS = 1800.0
+
+
 def _token_scores(pairs: list[tuple[int, float]]) -> dict:
     logprobs = [score for _, score in pairs]
     return {
@@ -1246,128 +1252,206 @@ class Qwen3ASRModel(nn.Module):
         system_prompt,
         batch_size,
         verbose,
+        prefill_step_size: int = 2048,
         token_scores: Optional[list[list[tuple[int, float]]]] = None,
     ):
-        """Transcribe chunks in batches of ``batch_size``.
+        """Transcribe chunks together, ``batch_size`` rows at a time.
 
-        Decode is memory-bandwidth bound: a single sequence reads all weights to
-        emit one token. Batching independent chunks amortizes those weight reads
-        across the batch. Chunks within a batch are padded (audio) to equal
-        length so prompts share one length and the plain causal mask stays valid.
+        Decode is memory-bandwidth bound: one row reads every weight to emit
+        one token, so decoding rows together shares those reads. Chunks are
+        grouped by length, and each prompt is left-padded to the longest in its
+        group with the padding masked out, so no chunk's audio is padded and a
+        chunk's transcript does not depend on the chunks beside it. A row
+        leaves the batch once it emits EOS.
+
+        ``language`` is one value for every chunk or a list with one per chunk.
+        ``token_scores``, if given, holds one list per chunk, which receives the
+        chunk's (token id, log probability) pairs.
         """
-        from mlx_audio.lm.models.cache import KVCache
+        count = len(chunks)
+        if isinstance(language, (list, tuple)):
+            if len(language) != count:
+                raise ValueError("language must have one item per chunk")
+            languages = list(language)
+        else:
+            languages = [language] * count
 
-        eos_token_ids = self._eos_token_ids()
-        texts = [""] * len(chunks)
-        gen_tokens = [0] * len(chunks)
-        prompt_tokens = [0] * len(chunks)
-        processed = [False] * len(chunks)
+        texts = [""] * count
+        gen_tokens = [0] * count
+        prompt_tokens = [0] * count
+        processed = [False] * count
 
         if max_tokens <= 0:
             return texts, gen_tokens, prompt_tokens, processed
 
-        pbar = tqdm(total=len(chunks), desc="Processing chunks", disable=not verbose)
-        for b0 in range(0, len(chunks), batch_size):
-            group = chunks[b0 : b0 + batch_size]
-            pad_to = max(len(c[0]) for c in group)
-
-            embeds = []
-            token_histories = [] if logits_processors else None
-            for chunk_audio, _ in group:
-                audio = chunk_audio
-                if len(audio) < pad_to:
-                    audio = np.pad(audio, (0, pad_to - len(audio)))
-                feats, fmask, n_audio = self._preprocess_audio(audio)
-                af = self.get_audio_features(feats, fmask)
-                input_ids = self._build_prompt(n_audio, language, system_prompt)
-                embeds.append(self._build_inputs_embeds(input_ids, af)[0])
-                if token_histories is not None:
-                    token_histories.append(input_ids[0])
-
-            x = mx.stack(embeds, axis=0)  # (B, L, H), equal L
-            bsz = x.shape[0]
-            for i in range(bsz):
-                prompt_tokens[b0 + i] = x.shape[1]
-
-            cache = [
-                KVCache() for _ in range(self.config.text_config.num_hidden_layers)
-            ]
-            # Prefill: run the transformer over the whole prompt (fills the KV
-            # cache) but project only the last position through the big vocab
-            # head — the other ~L positions are never sampled.
-            hidden = self.model(inputs_embeds=x, cache=cache)[:, -1:, :]
-            logits = (
-                self.lm_head(hidden)
-                if self.lm_head is not None
-                else self.model.embed_tokens.as_linear(hidden)
+        # Longest first: rows of similar length share a group (little padding,
+        # similar decode lengths), and the largest group runs first.
+        order = sorted(range(count), key=lambda i: len(chunks[i][0]), reverse=True)
+        pbar = tqdm(total=count, desc="Processing chunks", disable=not verbose)
+        for b0 in range(0, count, batch_size):
+            rows = order[b0 : b0 + batch_size]
+            token_ids, lengths, scores = self._decode_rows(
+                [chunks[i][0] for i in rows],
+                [languages[i] for i in rows],
+                max_tokens=max_tokens,
+                sampler=sampler,
+                logits_processors=logits_processors,
+                system_prompt=system_prompt,
+                prefill_step_size=prefill_step_size,
+                return_scores=token_scores is not None,
             )
-
-            def apply_logits_processors(logits):
-                if token_histories is None:
-                    return logits
-                processed = []
-                for i, tokens in enumerate(token_histories):
-                    sample_logits = logits[i : i + 1]
-                    for processor in logits_processors:
-                        sample_logits = processor(tokens, sample_logits)
-                    processed.append(sample_logits)
-                return mx.concatenate(processed, axis=0)
-
-            def sample(logits):
-                # Float32 normalization preserves close logits and the nucleus mass.
-                logits = apply_logits_processors(logits[:, -1, :]).astype(mx.float32)
-                logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
-                ids = sampler(logprobs)
-                if token_scores is None:
-                    mx.async_eval(ids)
-                    return ids, None
-                scores = mx.take_along_axis(logprobs, ids[:, None], axis=-1).squeeze(-1)
-                mx.async_eval(ids, scores)
-                return ids, scores
-
-            y, scores = sample(logits)
-            out_ids = [[] for _ in range(bsz)]
-            done = [False] * bsz
-            for _ in range(max_tokens):
-                if token_histories is not None:
-                    for i in range(bsz):
-                        if not done[i]:
-                            token_histories[i] = mx.concatenate(
-                                [token_histories[i], y[i : i + 1]]
-                            )
-
-                # Build and kick off the next step before consuming the current
-                # one, so the GPU runs this step while Python walks the tokens
-                # (overlap pattern from mlx_lm.generate_step).
-                next_logits = self._forward_with_embeds(
-                    self.model.embed_tokens(y[:, None]), cache
-                )
-                next_y, next_scores = sample(next_logits)
-
-                current_tokens = y.tolist()
-                current_scores = scores.tolist() if scores is not None else None
-                for i, t in enumerate(current_tokens):
-                    if done[i]:
-                        continue
-                    processed[b0 + i] = True
-                    if t in eos_token_ids:
-                        done[i] = True
-                    else:
-                        out_ids[i].append(t)
-                        if token_scores is not None:
-                            token_scores[b0 + i].append((t, current_scores[i]))
-                if all(done):
-                    break
-                y, scores = next_y, next_scores
-
-            for i in range(bsz):
-                texts[b0 + i] = self._tokenizer.decode(
-                    out_ids[i], skip_special_tokens=True
-                )
-                gen_tokens[b0 + i] = len(out_ids[i])
-            pbar.update(bsz)
+            if token_scores is not None:
+                for i, ids, row_scores in zip(rows, token_ids, scores):
+                    token_scores[i].extend(zip(ids, row_scores))
+            for i, ids, length in zip(rows, token_ids, lengths):
+                texts[i] = self._tokenizer.decode(ids, skip_special_tokens=True)
+                gen_tokens[i] = len(ids)
+                prompt_tokens[i] = length
+                processed[i] = True
+            pbar.update(len(rows))
+            mx.clear_cache()
         pbar.close()
         return texts, gen_tokens, prompt_tokens, processed
+
+    def _penalty_history(self, prompt: mx.array) -> mx.array:
+        """The prompt tokens that logits processors see before decoding starts."""
+        return prompt
+
+    def _decode_rows(
+        self,
+        audios,
+        languages,
+        *,
+        max_tokens,
+        sampler,
+        logits_processors,
+        system_prompt,
+        prefill_step_size,
+        return_scores=False,
+    ):
+        """Decode several chunks as one batch.
+
+        Returns each row's generated token ids (EOS excluded), its prompt
+        length and, with ``return_scores``, the log probability of each token.
+        """
+        from mlx_audio.lm.models.cache import BatchKVCache
+
+        embeds = []
+        histories = [] if logits_processors else None
+        for audio, language in zip(audios, languages):
+            features, feature_mask, num_audio_tokens = self._preprocess_audio(audio)
+            audio_features = self.get_audio_features(features, feature_mask)
+            input_ids = self._build_prompt(num_audio_tokens, language, system_prompt)
+            embeds.append(self._build_inputs_embeds(input_ids, audio_features)[0])
+            if histories is not None:
+                histories.append(self._penalty_history(input_ids[0]))
+            # Encode one row at a time and release the encoder's buffers
+            # before the next, as the single-row path does.
+            mx.eval(embeds[-1])
+            del features, feature_mask, audio_features
+            mx.clear_cache()
+
+        lengths = [int(e.shape[0]) for e in embeds]
+        width = max(lengths)
+        left_padding = [width - n for n in lengths]
+        x = mx.stack(
+            [mx.pad(e, [(pad, 0), (0, 0)]) for e, pad in zip(embeds, left_padding)]
+        )
+        del embeds
+        cache = [
+            BatchKVCache(left_padding)
+            for _ in range(self.config.text_config.num_hidden_layers)
+        ]
+        # Allocate the whole prompt at once. Grown step by step, the cache
+        # leaves each outgrown buffer in MLX's buffer cache, which reaches
+        # tens of GB for long prompts in a batch.
+        decode_step = BatchKVCache.step
+        for c in cache:
+            c.step = -(-width // decode_step) * decode_step
+
+        # Prefill in steps to bound activation memory, then run the last
+        # position alone, as generate_step does; only it goes through the
+        # vocabulary head.
+        for start in range(0, width - 1, prefill_step_size):
+            end = min(start + prefill_step_size, width - 1)
+            self.model(inputs_embeds=x[:, start:end], cache=cache)
+            mx.eval([c.state for c in cache])
+        hidden = self.model(inputs_embeds=x[:, -1:], cache=cache)
+        for c in cache:
+            c.step = decode_step
+        logits = (
+            self.lm_head(hidden)
+            if self.lm_head is not None
+            else self.model.embed_tokens.as_linear(hidden)
+        )[:, -1, :]
+        del x, hidden
+
+        def next_token(logits):
+            if histories is not None:
+                rows = []
+                for i, tokens in enumerate(histories):
+                    row = logits[i : i + 1]
+                    for processor in logits_processors:
+                        row = processor(tokens, row)
+                    rows.append(row)
+                logits = mx.concatenate(rows, axis=0)
+            # Float32 normalization preserves close logits and the nucleus mass.
+            logits = logits.astype(mx.float32)
+            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            ids = sampler(logprobs)
+            if not return_scores:
+                mx.async_eval(ids)
+                return ids, None
+            scores = mx.take_along_axis(logprobs, ids[:, None], axis=-1).squeeze(-1)
+            mx.async_eval(ids, scores)
+            return ids, scores
+
+        eos_token_ids = self._eos_token_ids()
+        active = list(range(len(audios)))
+        out_ids = [[] for _ in audios]
+        out_scores = [[] for _ in audios]
+        y, scores = next_token(logits)
+        for step in range(max_tokens):
+            if histories is not None:
+                histories = [
+                    mx.concatenate([tokens, y[i : i + 1]])
+                    for i, tokens in enumerate(histories)
+                ]
+
+            # Queue the next step before reading this one, so the GPU works
+            # while Python walks the tokens (as in generate_step).
+            next_logits = self._forward_with_embeds(
+                self.model.embed_tokens(y[:, None]), cache
+            )
+            next_y, next_scores = next_token(next_logits[:, -1, :])
+
+            keep = []
+            step_scores = scores.tolist() if return_scores else None
+            for i, token in enumerate(y.tolist()):
+                if token not in eos_token_ids:
+                    out_ids[active[i]].append(token)
+                    if return_scores:
+                        out_scores[active[i]].append(step_scores[i])
+                    keep.append(i)
+            if not keep:
+                break
+            if len(keep) < len(active):
+                # Finished rows leave the batch.
+                index = mx.array(keep)
+                for c in cache:
+                    c.filter(index)
+                next_y = next_y[index]
+                if return_scores:
+                    next_scores = next_scores[index]
+                active = [active[i] for i in keep]
+                if histories is not None:
+                    histories = [histories[i] for i in keep]
+            y, scores = next_y, next_scores
+            if step % 256 == 0:
+                # Release outgrown cache buffers, as generate_step does.
+                mx.clear_cache()
+
+        return out_ids, lengths, out_scores
 
     def generate(
         self,
@@ -1395,9 +1479,10 @@ class Qwen3ASRModel(nn.Module):
     ) -> Union[STTOutput, List[STTOutput], Generator[StreamingResult, None, None]]:
         """Generate transcription from one audio input or a list of inputs.
 
-        Lists are processed independently in input order. ``batch_size`` still
-        controls parallel decoding of chunks within each input. Streaming a
-        list is not supported.
+        With ``batch_size`` > 1, the chunks of every input in a list are
+        decoded together, ``batch_size`` rows at a time; outputs keep input
+        order. With ``batch_size`` 1, inputs run one after another. Streaming
+        a list is not supported.
 
         Args:
             max_tokens: Maximum tokens generated per chunk (default: 8192).
@@ -1408,6 +1493,8 @@ class Qwen3ASRModel(nn.Module):
             return_logprobs: Include generated token IDs, selected log probabilities
                 and their mean and minimum in non-streaming segments.
         """
+        if prefill_step_size <= 0:
+            raise ValueError("prefill_step_size must be positive")
         if stream and return_logprobs:
             raise ValueError(
                 "Use stream_generate() for streaming token log probabilities"
@@ -1456,6 +1543,28 @@ class Qwen3ASRModel(nn.Module):
                 languages = language
         else:
             languages = [language] * len(audio)
+
+        if batch_size is not None and batch_size > 1 and max_tokens > 0 and audio:
+            return self._generate_many(
+                audio,
+                languages,
+                max_tokens=max_tokens,
+                batch_size=batch_size,
+                temperature=temperature,
+                top_p=top_p,
+                top_k=top_k,
+                min_p=min_p,
+                min_tokens_to_keep=min_tokens_to_keep,
+                repetition_penalty=repetition_penalty,
+                repetition_context_size=repetition_context_size,
+                prefill_step_size=prefill_step_size,
+                chunk_duration=chunk_duration,
+                min_chunk_duration=min_chunk_duration,
+                verbose=verbose,
+                system_prompt=system_prompt,
+                hotwords=hotwords,
+                return_logprobs=return_logprobs,
+            )
 
         return [
             self._generate_one(
@@ -1534,9 +1643,6 @@ class Qwen3ASRModel(nn.Module):
                 system_prompt=system_prompt,
             )
 
-        from mlx_audio.lm.sample_utils import make_logits_processors, make_sampler
-        from mlx_audio.stt.utils import load_audio
-
         del kwargs
 
         if batch_size is None:
@@ -1545,93 +1651,35 @@ class Qwen3ASRModel(nn.Module):
             raise ValueError("batch_size must be >= 1")
 
         start_time = time.time()
-
-        if not hasattr(self, "_tokenizer") or not hasattr(self, "_feature_extractor"):
-            raise RuntimeError(
-                "Tokenizer/FeatureExtractor not initialized. Call post_load_hook first."
-            )
-
-        # Load audio
-        if isinstance(audio, str):
-            audio = load_audio(audio)
-        audio_np = np.array(audio) if isinstance(audio, mx.array) else audio
-        total_duration = _audio_duration(audio_np, self.sample_rate)
-
-        # Split into chunks if needed
-        chunks = split_audio_into_chunks(
-            audio_np,
-            sr=self.sample_rate,
-            chunk_duration=chunk_duration,
-            min_chunk_duration=min_chunk_duration,
+        self._check_initialized()
+        chunks, chunk_end_times = self._load_chunks(
+            audio, chunk_duration, min_chunk_duration
         )
-        chunk_end_times = [offset for _, offset in chunks[1:]] + [total_duration]
-
-        sampler = make_sampler(
+        sampler, logits_processors = self._make_sampling(
             temperature,
             top_p,
+            top_k,
             min_p,
-            min_tokens_to_keep=min_tokens_to_keep,
-            top_k=top_k,
+            min_tokens_to_keep,
+            repetition_penalty,
+            repetition_context_size,
         )
-
-        logits_processors = (
-            make_logits_processors(
-                repetition_penalty=repetition_penalty,
-                repetition_context_size=repetition_context_size,
-            )
-            if repetition_penalty
-            else None
-        )
-
-        # Process chunks
-        all_texts = []
-        segments = []
-        total_prompt_tokens = 0
-        total_generation_tokens = 0
 
         if max_tokens > 0 and batch_size > 1 and len(chunks) > 1:
-            batch_scores = [[] for _ in chunks] if return_logprobs else None
-            texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
-                chunks,
+            return self._decode_window(
+                [(language, chunks, chunk_end_times)],
+                start_time,
+                return_logprobs=return_logprobs,
                 max_tokens=max_tokens,
                 sampler=sampler,
                 logits_processors=logits_processors,
-                language=language,
                 system_prompt=system_prompt,
                 batch_size=batch_size,
                 verbose=verbose,
-                token_scores=batch_scores,
-            )
-            for i, (
-                (chunk_audio, offset_sec),
-                chunk_end,
-                text,
-                gt,
-                pt,
-                was_processed,
-            ) in enumerate(
-                zip(chunks, chunk_end_times, texts, gen_toks, prompt_toks, processed)
-            ):
-                if not was_processed:
-                    continue
-                chunk_language = language
-                if language is None:
-                    chunk_language, text = self.extract_language(text)
-                all_texts.append(text)
-                total_prompt_tokens += pt
-                total_generation_tokens += gt
-                segments.append(
-                    {
-                        "text": text,
-                        "language": chunk_language,
-                        "start": offset_sec,
-                        "end": chunk_end,
-                    }
-                )
-                if batch_scores is not None:
-                    segments[-1].update(_token_scores(batch_scores[i]))
-            chunks = []  # skip the sequential loop below
+                prefill_step_size=prefill_step_size,
+            )[0]
 
+        results = []
         chunk_iter = tqdm(
             zip(chunks, chunk_end_times),
             total=len(chunks),
@@ -1652,58 +1700,214 @@ class Qwen3ASRModel(nn.Module):
                 system_prompt=system_prompt,
                 token_scores=scores,
             )
+            results.append(
+                (text, language, offset_sec, chunk_end, prompt_toks, gen_toks, scores)
+            )
 
+            # Clear cache between chunks
+            mx.clear_cache()
+
+        return self._chunk_output(results, time.time() - start_time)
+
+    def _generate_many(
+        self,
+        audios,
+        languages,
+        *,
+        max_tokens,
+        batch_size,
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        min_tokens_to_keep,
+        repetition_penalty,
+        repetition_context_size,
+        prefill_step_size,
+        chunk_duration,
+        min_chunk_duration,
+        verbose,
+        system_prompt,
+        hotwords,
+        return_logprobs=False,
+    ) -> List[STTOutput]:
+        """Transcribe several inputs, decoding their chunks together.
+
+        Inputs are loaded a window at a time and released once decoded. Every
+        output reports the time of its window, since its chunks were decoded
+        alongside the other inputs' chunks.
+        """
+        from mlx_audio.stt.utils import merge_hotwords
+
+        system_prompt = merge_hotwords(system_prompt, hotwords)
+        self._check_initialized()
+        sampler, logits_processors = self._make_sampling(
+            temperature,
+            top_p,
+            top_k,
+            min_p,
+            min_tokens_to_keep,
+            repetition_penalty,
+            repetition_context_size,
+        )
+
+        outputs = []
+        while len(outputs) < len(audios):
+            start_time = time.time()
+            # Starting a new window releases the previous one's audio.
+            window, count, seconds = [], 0, 0.0
+            for index in range(len(outputs), len(audios)):
+                chunks, ends = self._load_chunks(
+                    audios[index], chunk_duration, min_chunk_duration
+                )
+                window.append((self._language_name(languages[index]), chunks, ends))
+                count += len(chunks)
+                seconds += ends[-1]
+                del chunks
+                if count >= _WINDOW_BATCHES * batch_size or (
+                    count >= batch_size and seconds >= _WINDOW_SECONDS
+                ):
+                    break
+            outputs += self._decode_window(
+                window,
+                start_time,
+                return_logprobs=return_logprobs,
+                max_tokens=max_tokens,
+                sampler=sampler,
+                logits_processors=logits_processors,
+                system_prompt=system_prompt,
+                batch_size=batch_size,
+                verbose=verbose,
+                prefill_step_size=prefill_step_size,
+            )
+        return outputs
+
+    def _decode_window(
+        self, window, start_time, *, return_logprobs, **options
+    ) -> List[STTOutput]:
+        """Decode the chunks of one or more loaded inputs together.
+
+        ``window`` holds (language, chunks, chunk end times) per input.
+        """
+        chunks = [chunk for _, input_chunks, _ in window for chunk in input_chunks]
+        languages = [
+            language for language, input_chunks, _ in window for _ in input_chunks
+        ]
+        scores = [[] for _ in chunks] if return_logprobs else None
+        texts, gen_tokens, prompt_tokens, processed = self._generate_chunks_batched(
+            chunks, language=languages, token_scores=scores, **options
+        )
+        elapsed = time.time() - start_time
+
+        outputs = []
+        row = 0
+        for language, input_chunks, ends in window:
+            results = []
+            for (_, offset), end in zip(input_chunks, ends):
+                if processed[row]:
+                    results.append(
+                        (
+                            texts[row],
+                            language,
+                            offset,
+                            end,
+                            prompt_tokens[row],
+                            gen_tokens[row],
+                            scores[row] if return_logprobs else None,
+                        )
+                    )
+                row += 1
+            outputs.append(self._chunk_output(results, elapsed))
+        return outputs
+
+    def _check_initialized(self):
+        if not hasattr(self, "_tokenizer") or not hasattr(self, "_feature_extractor"):
+            raise RuntimeError(
+                "Tokenizer/FeatureExtractor not initialized. Call post_load_hook first."
+            )
+
+    def _load_chunks(self, audio, chunk_duration, min_chunk_duration):
+        """Load one input and split it into (chunk, offset) pairs and end times."""
+        from mlx_audio.stt.utils import load_audio
+
+        if isinstance(audio, str):
+            audio = load_audio(audio)
+        audio_np = np.array(audio) if isinstance(audio, mx.array) else audio
+        total_duration = _audio_duration(audio_np, self.sample_rate)
+        chunks = split_audio_into_chunks(
+            audio_np,
+            sr=self.sample_rate,
+            chunk_duration=chunk_duration,
+            min_chunk_duration=min_chunk_duration,
+        )
+        chunk_end_times = [offset for _, offset in chunks[1:]] + [total_duration]
+        return chunks, chunk_end_times
+
+    @staticmethod
+    def _make_sampling(
+        temperature,
+        top_p,
+        top_k,
+        min_p,
+        min_tokens_to_keep,
+        repetition_penalty,
+        repetition_context_size,
+    ):
+        from mlx_audio.lm.sample_utils import make_logits_processors, make_sampler
+
+        sampler = make_sampler(
+            temperature,
+            top_p,
+            min_p,
+            min_tokens_to_keep=min_tokens_to_keep,
+            top_k=top_k,
+        )
+        logits_processors = (
+            make_logits_processors(
+                repetition_penalty=repetition_penalty,
+                repetition_context_size=repetition_context_size,
+            )
+            if repetition_penalty
+            else None
+        )
+        return sampler, logits_processors
+
+    def _chunk_output(self, results, elapsed) -> STTOutput:
+        """Build one input's output from its chunks' results, in chunk order.
+
+        ``results`` holds (text, language, start, end, prompt tokens,
+        generation tokens, token scores or None) per chunk.
+        """
+        texts = []
+        segments = []
+        total_prompt_tokens = 0
+        total_generation_tokens = 0
+        for text, language, start, end, prompt_toks, gen_toks, scores in results:
             # Detect per chunk; the request's language must stay unset so that
             # later chunks are auto-detected too.
             chunk_language = language
             if language is None:
                 chunk_language, text = self.extract_language(text)
-
-            all_texts.append(text)
+            texts.append(text)
             total_prompt_tokens += prompt_toks
             total_generation_tokens += gen_toks
-
-            # Create segment for this chunk
             segments.append(
-                {
-                    "text": text,
-                    "language": chunk_language,
-                    "start": offset_sec,
-                    "end": chunk_end,
-                }
+                {"text": text, "language": chunk_language, "start": start, "end": end}
             )
-
             if scores is not None:
                 segments[-1].update(_token_scores(scores))
 
-            # Clear cache between chunks
-            mx.clear_cache()
-
-        end_time = time.time()
-
-        # Combine transcriptions
-        full_text = _join_chunk_texts(
-            all_texts, [segment["language"] for segment in segments]
-        )
-
+        languages = [segment["language"] for segment in segments]
         return STTOutput(
-            text=full_text,
+            text=_join_chunk_texts(texts, languages),
             segments=segments,
-            language=[segment["language"] for segment in segments],
+            language=languages,
             prompt_tokens=total_prompt_tokens,
             generation_tokens=total_generation_tokens,
             total_tokens=total_prompt_tokens + total_generation_tokens,
-            total_time=end_time - start_time,
-            prompt_tps=(
-                total_prompt_tokens / (end_time - start_time)
-                if end_time > start_time
-                else 0
-            ),
-            generation_tps=(
-                total_generation_tokens / (end_time - start_time)
-                if end_time > start_time
-                else 0
-            ),
+            total_time=elapsed,
+            prompt_tps=total_prompt_tokens / elapsed if elapsed > 0 else 0,
+            generation_tps=total_generation_tokens / elapsed if elapsed > 0 else 0,
         )
 
     def stream_transcribe(
