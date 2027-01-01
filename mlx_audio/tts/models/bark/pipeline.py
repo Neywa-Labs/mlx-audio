@@ -212,7 +212,7 @@ class Pipeline:
         x_semantic: mx.array,
         voice: str = "announcer",
         temperature: float = 0.7,
-        max_coarse_history: int = 60,  # min 60 (faster), max 630 (more context)
+        max_coarse_history: int = 630,  # min 60 (faster), max 630 (more context)
         sliding_window_len: int = 60,
         use_kv_caching: bool = False,
         **kwargs,
@@ -286,7 +286,7 @@ class Pipeline:
         # Inference
         x_semantic_in = x_semantic.reshape(1, -1)
         x_coarse_in = x_coarse.reshape(1, -1)
-        n_window_steps = int(round(n_steps / sliding_window_len))
+        n_window_steps = int(math.ceil(n_steps / sliding_window_len))
         n_step = 0
         for _ in tqdm.tqdm(
             range(n_window_steps), total=n_window_steps, disable=not verbose
@@ -352,13 +352,13 @@ class Pipeline:
         self,
         x_coarse_gen: mx.array,
         temperature: float = 0.7,
+        voice: Optional[str] = None,
         **kwargs,
     ):
-        verbose = kwargs.get("verbose", False)
         """Generate fine tokens from coarse tokens."""
+        verbose = kwargs.get("verbose", False)
         if verbose:
             print("Generating fine tokens...")
-        x_fine_history = None
         n_coarse = x_coarse_gen.shape[0]
         in_arr = mx.concatenate(
             [
@@ -368,7 +368,21 @@ class Pipeline:
             ],
             axis=0,
         )
+        # prepend the voice's history if available (max 512)
         n_history = 0
+        if voice is not None:
+            x_fine_history = mx.array(_load_voice_prompt(voice)["fine_prompt"])
+            assert (
+                len(x_fine_history.shape) == 2
+                and x_fine_history.shape[0] == N_FINE_CODEBOOKS
+                and x_fine_history.min() >= 0
+                and x_fine_history.max() <= CODEBOOK_SIZE - 1
+            )
+            x_fine_history = x_fine_history[:, -512:]
+            n_history = x_fine_history.shape[1]
+            in_arr = mx.concatenate(
+                [x_fine_history.astype(in_arr.dtype), in_arr], axis=1
+            )
         n_remove_from_end = 0
         # need to pad if too short (since non-causal model)
         if in_arr.shape[1] < 1024:
@@ -432,9 +446,15 @@ class Pipeline:
             text, voice, temperature, use_kv_caching, **kwargs
         )
         coarse_tokens = self.generate_coarse(
-            semantic_tokens, voice, temperature, use_kv_caching, **kwargs
+            semantic_tokens,
+            voice=voice,
+            temperature=temperature,
+            use_kv_caching=use_kv_caching,
+            **kwargs,
         )
-        fine_tokens = self.generate_fine(coarse_tokens, temperature, **kwargs)
+        fine_tokens = self.generate_fine(
+            coarse_tokens, temperature=temperature, voice=voice, **kwargs
+        )
         # TODO: adjust speed
         # audio_arr = adjust_speed(fine_tokens, speed)
         audio_arr = codec_decode(self.codec_model, fine_tokens)
