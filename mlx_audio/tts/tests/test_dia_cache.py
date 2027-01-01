@@ -261,6 +261,89 @@ class TestDiaGenerationCache(unittest.TestCase):
         self.assertEqual(state["tokens"], 32)
         self.assertEqual(state["caches"][0].offset, 72)
 
+    def test_eos_and_pad_replace_sampled_tokens_without_overflow(self):
+        for frames in (None, 8):
+            with self.subTest(frames=frames):
+                mx.random.seed(2)
+                with patch.object(dia, "DAC", _FakeDAC):
+                    model = dia.Model(_tiny_config())
+                _randomize_projections(model.model)
+                model.dac_model.frames = frames or 8
+
+                vocab_size = model.config.model.tgt_vocab_size
+                eos_val = model.config.data.audio_eos_value
+                pad_val = model.config.data.audio_pad_value
+                delay_pattern = model.config.data.delay_pattern
+                decoder = model.model.decoder
+                decode_step = decoder.decode_step
+
+                seen_decode_ids = []
+                captured_codes = []
+                sample_calls = {"n": 0}
+
+                def record_decode(**kwargs):
+                    ids = np.array(kwargs["tgt_ids_Bx1xC"], dtype=np.int32)
+                    seen_decode_ids.append(ids)
+                    return decode_step(**kwargs)
+
+                def sample(logits, **kwargs):
+                    mx.eval(logits)
+                    sample_calls["n"] += 1
+                    value = eos_val if sample_calls["n"] == 1 else 500
+                    return mx.full((9,), value, dtype=mx.int32)
+
+                def capture_codebook(generated_codes, *args, **kwargs):
+                    captured_codes.append(np.array(generated_codes, dtype=np.int32))
+                    return np.zeros(64)
+
+                decoder.decode_step = record_decode
+                reference = (
+                    None if frames is None else mx.zeros((4410,), dtype=mx.float32)
+                )
+                with (
+                    patch.object(dia, "_sample_next_token", side_effect=sample),
+                    patch.object(
+                        dia, "codebook_to_audio", side_effect=capture_codebook
+                    ),
+                ):
+                    _, tokens = model._generate(
+                        "[S1] Hello",
+                        max_tokens=64,
+                        ref_audio=reference,
+                        cfg_scale=0,
+                    )
+
+                self.assertEqual(tokens, 30)
+                self.assertEqual(len(captured_codes), 1)
+                codes = captured_codes[0]  # (C, T_generated)
+
+                for ids in seen_decode_ids:
+                    self.assertTrue(
+                        ((ids >= 0) & (ids < vocab_size)).all(),
+                        f"Out-of-range token id fed to decoder: min={ids.min()}, max={ids.max()}",
+                    )
+                self.assertTrue(
+                    ((codes >= 0) & (codes < vocab_size)).all(),
+                    f"Out-of-range token id in generated codes: min={codes.min()}, max={codes.max()}",
+                )
+
+                # After step 0 triggers EOS with countdown=30 and max_delay=15,
+                # step_after_eos reaches 0 at generated index 15 (16th written token).
+                for step_after_eos in range(14):
+                    col = codes[:, 15 + step_after_eos]
+                    expected = np.array(
+                        [
+                            (
+                                eos_val
+                                if step_after_eos == d
+                                else (pad_val if step_after_eos > d else 500)
+                            )
+                            for d in delay_pattern
+                        ],
+                        dtype=np.int32,
+                    )
+                    np.testing.assert_array_equal(col, expected)
+
 
 if __name__ == "__main__":
     unittest.main()

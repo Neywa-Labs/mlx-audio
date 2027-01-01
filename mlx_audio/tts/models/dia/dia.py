@@ -559,27 +559,12 @@ class Model(nn.Module):
 
             if eos_countdown > 0:
                 step_after_eos = max_delay_pattern - eos_countdown
+                generated_BxTxC = generated_BxTxC.astype(mx.int32)
                 for i, d in enumerate(delay_pattern):
                     if step_after_eos == d:
-                        # Update EOS token
-                        # Create new array with updated value at position i in the current sequence
-                        eos_values = mx.zeros((2, num_channels), dtype=mx.int32)
-                        eos_values = eos_values.at[:, i].add(audio_eos_value)
-                        # Replace the values at step+1
-                        generated_BxTxC = generated_BxTxC.astype(mx.int32)
-                        generated_BxTxC = generated_BxTxC.at[:, step + 1, :].add(
-                            eos_values
-                        )
+                        generated_BxTxC[:, step + 1, i] = audio_eos_value
                     elif step_after_eos > d:
-                        # Update PAD token
-                        # Create new array with updated value at position i in the current sequence
-                        pad_values = mx.zeros((2, num_channels), dtype=mx.int32)
-                        pad_values = pad_values.at[:, i].add(audio_pad_value)
-                        # Replace the values at step+1
-                        generated_BxTxC = generated_BxTxC.astype(mx.int32)
-                        generated_BxTxC = generated_BxTxC.at[:, step + 1, :].add(
-                            pad_values
-                        )
+                        generated_BxTxC[:, step + 1, i] = audio_pad_value
 
                 eos_countdown -= 1
                 if eos_countdown == 0:
