@@ -403,3 +403,90 @@ def test_stream_generate_warns_when_model_is_near_the_wired_limit(monkeypatch):
 
     assert [r.token for r in responses] == [2, 3, 4]
     assert limits == [4 * gib, 0]
+
+
+def test_generate_step_clears_cache_when_kv_cache_grows_mid_window(monkeypatch):
+    from mlx_audio.lm import generate as lm_generate
+    from mlx_audio.lm.models.cache import KVCache
+
+    class GrowingKVModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [None, None]
+
+        def make_cache(self):
+            return [KVCache() for _ in self.layers]
+
+        def __call__(self, tokens, cache=None, input_embeddings=None):
+            del input_embeddings
+            seq_len = tokens.shape[1]
+            kv = mx.ones((1, 2, seq_len, 16), mx.float16)
+            anchor = mx.array(0.0, mx.float16)
+            for layer_cache in cache:
+                keys, values = layer_cache.update_and_fetch(kv, kv)
+                anchor = anchor + keys[0, 0, 0, 0] * 0 + values[0, 0, 0, 0] * 0
+            eye = mx.eye(VOCAB, dtype=mx.float32)[(tokens + 1) % VOCAB]
+            return eye + anchor.astype(mx.float32)
+
+    clear_steps = []
+    current_step = ["prefill"]
+    real_clear = lm_generate.mx.clear_cache
+
+    def record_clear():
+        clear_steps.append(current_step[0])
+        real_clear()
+
+    monkeypatch.setattr(lm_generate.mx, "clear_cache", record_clear)
+
+    # Prompt of 255 tokens leaves KVCache at offset 255 / capacity 256 after prefill.
+    # Decode token 0 fills slot 256, and decode token 1 triggers KVCache growth (256 -> 512)
+    # far away from the fixed count % 256 == 0 boundary.
+    prompt = mx.arange(255, dtype=mx.int32) % VOCAB
+    produced = []
+    for idx, (tok, _) in enumerate(
+        generate_step(prompt, GrowingKVModel(), max_tokens=6, prefill_step_size=2048)
+    ):
+        produced.append(int(tok))
+        current_step[0] = f"after_yield_{idx}"
+
+    expected = [int((254 + 1 + i) % VOCAB) for i in range(6)]
+    assert produced == expected
+    assert "after_yield_0" in clear_steps
+
+
+def test_generate_step_bounds_mlx_buffer_cache_across_kv_growth():
+    from mlx_audio.lm.models.cache import KVCache
+
+    layers, heads, dim, prompt_len, new_tokens = 28, 4, 64, 4000, 700
+
+    class DummyKVModel(nn.Module):
+        def __init__(self):
+            super().__init__()
+            self.layers = [None] * layers
+
+        def make_cache(self):
+            return [KVCache() for _ in range(layers)]
+
+        def __call__(self, x, cache=None, input_embeddings=None):
+            del input_embeddings
+            kv = mx.ones((1, heads, x.shape[1], dim), mx.float16)
+            anchor = 0
+            for layer_cache in cache:
+                keys, values = layer_cache.update_and_fetch(kv, kv)
+                anchor = anchor + keys.sum() * 0 + values.sum() * 0
+            return mx.zeros((1, x.shape[1], 8)) + anchor
+
+    mx.clear_cache()
+    peak_cache = 0
+    for _ in generate_step(
+        mx.zeros(prompt_len, mx.int32),
+        DummyKVModel(),
+        max_tokens=new_tokens,
+        prefill_step_size=2048,
+    ):
+        peak_cache = max(peak_cache, mx.get_cache_memory())
+
+    final_kv_bytes = 2 * layers * heads * dim * 2 * (prompt_len + new_tokens)
+    # Without growth-triggered cache clearing, retired pre-growth KV slabs stay in
+    # MLX's buffer cache alongside active double-buffered slabs (> 4x final KV).
+    assert peak_cache < 2.5 * final_kv_bytes
