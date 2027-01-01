@@ -1021,7 +1021,9 @@ class TestPerChunkLanguage(unittest.TestCase):
             language=None,
         )
 
-        self.assertIsNone(model._generate_chunks_batched.call_args.kwargs["language"])
+        self.assertEqual(
+            model._generate_chunks_batched.call_args.kwargs["language"], [None, None]
+        )
         self.assertEqual(
             [segment["language"] for segment in out.segments], [None, "English"]
         )

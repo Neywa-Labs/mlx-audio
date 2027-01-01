@@ -1661,39 +1661,21 @@ class Qwen3ASRModel(nn.Module):
             repetition_context_size,
         )
 
-        results = []
         if max_tokens > 0 and batch_size > 1 and len(chunks) > 1:
-            batch_scores = [[] for _ in chunks] if return_logprobs else None
-            texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
-                chunks,
+            return self._decode_window(
+                [(language, chunks, chunk_end_times)],
+                start_time,
+                return_logprobs=return_logprobs,
                 max_tokens=max_tokens,
                 sampler=sampler,
                 logits_processors=logits_processors,
-                language=language,
                 system_prompt=system_prompt,
                 batch_size=batch_size,
                 verbose=verbose,
                 prefill_step_size=prefill_step_size,
-                token_scores=batch_scores,
-            )
-            for i, ((_, offset_sec), chunk_end) in enumerate(
-                zip(chunks, chunk_end_times)
-            ):
-                if processed[i]:
-                    scores = batch_scores[i] if return_logprobs else None
-                    results.append(
-                        (
-                            texts[i],
-                            language,
-                            offset_sec,
-                            chunk_end,
-                            prompt_toks[i],
-                            gen_toks[i],
-                            scores,
-                        )
-                    )
-            chunks = []  # skip the sequential loop below
+            )[0]
 
+        results = []
         chunk_iter = tqdm(
             zip(chunks, chunk_end_times),
             total=len(chunks),
@@ -1768,57 +1750,70 @@ class Qwen3ASRModel(nn.Module):
         outputs = []
         while len(outputs) < len(audios):
             start_time = time.time()
-            window, chunks, languages_by_chunk, seconds = [], [], [], 0.0
+            # Starting a new window releases the previous one's audio.
+            window, count, seconds = [], 0, 0.0
             for index in range(len(outputs), len(audios)):
-                language = self._language_name(languages[index])
-                input_chunks, ends = self._load_chunks(
+                chunks, ends = self._load_chunks(
                     audios[index], chunk_duration, min_chunk_duration
                 )
-                window.append((language, [offset for _, offset in input_chunks], ends))
-                chunks += input_chunks
-                languages_by_chunk += [language] * len(input_chunks)
+                window.append((self._language_name(languages[index]), chunks, ends))
+                count += len(chunks)
                 seconds += ends[-1]
-                del input_chunks
-                if len(chunks) >= _WINDOW_BATCHES * batch_size or (
-                    len(chunks) >= batch_size and seconds >= _WINDOW_SECONDS
+                del chunks
+                if count >= _WINDOW_BATCHES * batch_size or (
+                    count >= batch_size and seconds >= _WINDOW_SECONDS
                 ):
                     break
-
-            scores = [[] for _ in chunks] if return_logprobs else [None] * len(chunks)
-            texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
-                chunks,
+            outputs += self._decode_window(
+                window,
+                start_time,
+                return_logprobs=return_logprobs,
                 max_tokens=max_tokens,
                 sampler=sampler,
                 logits_processors=logits_processors,
-                language=languages_by_chunk,
                 system_prompt=system_prompt,
                 batch_size=batch_size,
                 verbose=verbose,
                 prefill_step_size=prefill_step_size,
-                token_scores=scores if return_logprobs else None,
             )
-            # Release this window's audio before the next one is loaded.
-            del chunks
+        return outputs
 
-            elapsed = time.time() - start_time
-            rows = zip(texts, prompt_toks, gen_toks, scores, processed)
-            for language, offsets, ends in window:
-                results = []
-                for offset, end in zip(offsets, ends):
-                    text, prompt_tokens, gen_tokens, row_scores, done = next(rows)
-                    if done:
-                        results.append(
-                            (
-                                text,
-                                language,
-                                offset,
-                                end,
-                                prompt_tokens,
-                                gen_tokens,
-                                row_scores,
-                            )
+    def _decode_window(
+        self, window, start_time, *, return_logprobs, **options
+    ) -> List[STTOutput]:
+        """Decode the chunks of one or more loaded inputs together.
+
+        ``window`` holds (language, chunks, chunk end times) per input.
+        """
+        chunks = [chunk for _, input_chunks, _ in window for chunk in input_chunks]
+        languages = [
+            language for language, input_chunks, _ in window for _ in input_chunks
+        ]
+        scores = [[] for _ in chunks] if return_logprobs else None
+        texts, gen_tokens, prompt_tokens, processed = self._generate_chunks_batched(
+            chunks, language=languages, token_scores=scores, **options
+        )
+        elapsed = time.time() - start_time
+
+        outputs = []
+        row = 0
+        for language, input_chunks, ends in window:
+            results = []
+            for (_, offset), end in zip(input_chunks, ends):
+                if processed[row]:
+                    results.append(
+                        (
+                            texts[row],
+                            language,
+                            offset,
+                            end,
+                            prompt_tokens[row],
+                            gen_tokens[row],
+                            scores[row] if return_logprobs else None,
                         )
-                outputs.append(self._chunk_output(results, elapsed))
+                    )
+                row += 1
+            outputs.append(self._chunk_output(results, elapsed))
         return outputs
 
     def _check_initialized(self):
