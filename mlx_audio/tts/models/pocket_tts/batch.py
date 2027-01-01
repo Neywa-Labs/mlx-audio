@@ -209,6 +209,7 @@ def generate(
 
     batch = _prepare_batch(model, requests, frames_after_eos, verbose, kwargs)
     if batch is None:
+        kwargs = dict(kwargs, _batch_fallback=True)
         for i, req in enumerate(requests):
             for part in model._generate_request(
                 req, stream, streaming_interval, frames_after_eos, verbose

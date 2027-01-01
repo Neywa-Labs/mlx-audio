@@ -29,6 +29,10 @@ from .weights import map_weights
 
 DEFAULT_AUDIO_PROMPT = "alba"
 _BLOCK_FRAMES = 28
+# On Phonon 31M, cover a short packet (up to 320 ms) before doubling
+# the group size to amortize host reads without tracing a 28-step graph.
+_SHORT_PACKET_FRAMES = 4
+_STREAM_BLOCK_FRAMES = 2 * _SHORT_PACKET_FRAMES
 _MAX_PREFIX_FRAMES = 1024
 _MAX_PROMPT_TOKENS = 256
 _MAX_GENERATION_FRAMES = 1024
@@ -233,6 +237,18 @@ class Model(nn.Module):
             self.lsd_decode_steps if lsd_decode_steps is None else lsd_decode_steps,
             self.noise_clamp if noise_clamp is None else noise_clamp,
             self.eos_threshold if eos_threshold is None else eos_threshold,
+        )
+
+    def _is_phonon_31m(self):
+        lm = self.config.flow_lm
+        return (
+            lm.flow_type == "lsd"
+            and lm.transformer.d_model == 512
+            and lm.transformer.num_layers == 6
+            and lm.flow.dim == 512
+            and lm.flow.depth == 6
+            and self.flow_lm.voice_name is None
+            and self.mimi.frame_rate == 12.5
         )
 
     def _can_accelerate(self, sampling: _SamplingParams | None = None):
@@ -492,8 +508,14 @@ class Model(nn.Module):
         # needs valid storage for all writes, including unused predictions.
         caches = model_state["flow_cache"]
         offset = caches[0].offset
-        groups = math.ceil((max_gen_len - 1) / block_frames)
-        required = offset + 1 + groups * block_frames
+        buffer = model_state.get("_stream_buffer")
+        if buffer is None:
+            groups = math.ceil((max_gen_len - 1) / block_frames)
+            required = offset + 1 + groups * block_frames
+        else:
+            # Variable initial groups can shift the last write by up to a block.
+            block_frames = min(block_frames, _STREAM_BLOCK_FRAMES)
+            required = offset + max_gen_len + block_frames - 1
         capacity = max(256, 1 << (required - 1).bit_length())
         self._expand_flow_cache(model_state, sequence_length=capacity)
         kv = [(c.keys[:, :, :capacity], c.values[:, :, :capacity]) for c in caches]
@@ -522,6 +544,12 @@ class Model(nn.Module):
             # Emit one frame immediately. If the stop falls exactly between
             # groups, only the terminal prediction is still outstanding.
             count = 1 if start == 0 or start == stop else block_frames
+            if buffer is not None and count > 1 and start < _STREAM_BLOCK_FRAMES:
+                count = min(count, _SHORT_PACKET_FRAMES)
+                # The buffer may still hold frames from the previous sentence.
+                if start == 1 and buffer.samples:
+                    missing = buffer.target - buffer.samples
+                    count = min(count, math.ceil(missing / self.mimi.frame_size))
             latents, flags, kv = block(
                 prev,
                 kv,
@@ -708,6 +736,15 @@ class Model(nn.Module):
                 return
 
             buffer = _AudioChunkBuffer(self.sample_rate, streaming_interval)
+            if (
+                pipeline is None
+                and warmup is None
+                and not kwargs.get("_batch_fallback")
+                and self._is_phonon_31m()
+                and buffer.target is not None
+                and buffer.target <= _SHORT_PACKET_FRAMES * self.mimi.frame_size
+            ):
+                model_state["_stream_buffer"] = buffer
             segment_idx = 0
             start_time = time.perf_counter()
             for chunk in self.generate_audio_stream(
