@@ -13,7 +13,7 @@ import tqdm
 from mlx.utils import tree_map, tree_unflatten
 from transformers import BertTokenizer
 
-from mlx_audio.lm.models.base import create_causal_mask
+from mlx_audio.lm.models.base import create_attention_mask
 
 from ..base import BaseModelArgs, GenerationResult
 from .pipeline import Pipeline
@@ -149,11 +149,6 @@ class CausalSelfAttention(nn.Module):
         self.n_head = args.n_head
         self.n_embd = args.n_embd
         self.dropout = args.dropout
-        self.bias = (
-            mx.tril(mx.ones([args.block_size, args.block_size]))
-            .reshape(1, 1, args.block_size, args.block_size)
-            .astype(mx.float32)
-        )
 
     def __call__(self, x, past_kv=None, use_cache=False):
         B, T, C = x.shape
@@ -166,7 +161,6 @@ class CausalSelfAttention(nn.Module):
             key = mx.concatenate([past_key, key], axis=-2)
             value = mx.concatenate([past_value, value], axis=-2)
 
-        FULL_T = key.shape[-2]
         if use_cache is True:
             present = (key, value)
         else:
@@ -177,7 +171,7 @@ class CausalSelfAttention(nn.Module):
             key,
             value,
             scale=1.0 / math.sqrt(key.shape[3]),
-            mask=self.bias[:, :, FULL_T - T : FULL_T, :FULL_T],
+            mask=create_attention_mask(x),
         )
         y = self.attn_dropout(y)
         y = y.transpose(0, 2, 1, 3).reshape(B, T, C)
@@ -430,6 +424,10 @@ class Model(nn.Module):
 
         sanitized_weights = {}
         for key, value in weights.items():
+            # The causal mask is not a weight. Some checkpoints store it as floats,
+            # which attention would add to the scores instead of masking them.
+            if key.endswith(".attn.bias"):
+                continue
             # there's no _orig_mod.transformer
             if "_orig_mod.transformer." in key:
                 key = key.replace("_orig_mod.transformer.", "")

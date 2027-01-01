@@ -818,6 +818,126 @@ class TestBarkPipeline(unittest.TestCase):
         self.assertEqual(fine_tokens.shape[1], 100)  # sequence_length
 
 
+class TestBarkGeneration(unittest.TestCase):
+    """Checks that generation follows the original Bark implementation."""
+
+    def setUp(self):
+        from mlx_audio.tts.models.bark.bark import Model, ModelConfig
+        from mlx_audio.tts.models.bark.pipeline import Pipeline
+
+        size = {"n_layer": 2, "n_head": 2, "n_embd": 16}
+        config = ModelConfig(
+            semantic_config=size,
+            coarse_acoustics_config=size,
+            fine_acoustics_config=size,
+            codec_config={},
+        )
+        mx.random.seed(0)
+        with patch("mlx_audio.tts.models.bark.bark.BertTokenizer.from_pretrained"):
+            self.model = Model(config)
+        with patch(
+            "mlx_audio.tts.models.bark.pipeline.Encodec.from_pretrained",
+            return_value=(None, None),
+        ):
+            self.pipeline = Pipeline(self.model, self.model.tokenizer, config)
+
+        fine = np.random.default_rng(0).integers(0, 1024, (8, 601))
+        self.voice = {
+            "semantic_prompt": np.arange(400),
+            "coarse_prompt": fine[:2],
+            "fine_prompt": fine,
+        }
+
+    def _run(self, n_semantic, **kwargs):
+        """Run the pipeline on given semantic tokens and record the model inputs."""
+        coarse_inputs, fine_inputs = [], []
+
+        def coarse_acoustics(x, use_cache=False, past_kv=None):
+            coarse_inputs.append(np.array(x))
+            return mx.zeros((1, 1, 12096)), ("cache" if use_cache else None)
+
+        def fine_acoustics(codebook, x):
+            fine_inputs.append(np.array(x))
+            return mx.zeros((1, 1024, 1056))
+
+        self.pipeline.model = SimpleNamespace(
+            coarse_acoustics=coarse_acoustics, fine_acoustics=fine_acoustics
+        )
+        semantic_tokens = mx.arange(n_semantic) + 1000
+        with (
+            patch.object(
+                self.pipeline,
+                "generate_text_semantic",
+                return_value=(semantic_tokens, mx.zeros((256,))),
+            ),
+            patch(
+                "mlx_audio.tts.models.bark.pipeline.codec_decode",
+                side_effect=lambda codec, tokens: tokens,
+            ),
+        ):
+            (result,) = self.pipeline("text", use_kv_caching=True, **kwargs)
+        return np.array(result.audio), coarse_inputs, fine_inputs
+
+    def test_prompt_pass_is_causal(self):
+        from mlx.utils import tree_flatten
+
+        # Some checkpoints store the causal mask as floats next to the weights.
+        weights = dict(tree_flatten(self.model.parameters()))
+        for name in ("semantic", "coarse_acoustics"):
+            for layer in range(2):
+                weights[f"{name}.layers.{layer}.attn.bias"] = mx.tril(
+                    mx.ones((1, 1, 1024, 1024))
+                )
+        self.model.load_weights(list(self.model.sanitize(weights).items()))
+
+        x = mx.random.randint(0, 12000, (1, 40))
+        for name in ("semantic", "coarse_acoustics"):
+            with self.subTest(model=name):
+                gpt = getattr(self.model, name)
+                full, _ = gpt(x)
+                _, cache = gpt(x[:, :-1], use_cache=True)
+                cached, _ = gpt(x[:, -1:], past_kv=cache, use_cache=True)
+                np.testing.assert_allclose(
+                    np.array(cached), np.array(full), rtol=1e-3, atol=1e-5
+                )
+
+    def test_coarse_stage_sees_voice_and_earlier_tokens(self):
+        _, coarse_inputs, _ = self._run(100, voice=self.voice)
+
+        prompts = [x[0] for x in coarse_inputs if x.shape[1] > 1]
+        steps = [x[0] for x in coarse_inputs if x.shape[1] == 1]
+        # 300 coarse tokens are generated in 5 windows of 60
+        self.assertEqual(len(prompts), 5)
+        self.assertEqual(len(steps), 300 - 5)
+
+        voice_tokens = self.voice["coarse_prompt"] + np.array([[10_000], [11_024]])
+        voice_tokens = voice_tokens.T.reshape(-1)
+        # 209 semantic tokens of the voice go with 628 coarse ones, minus 2
+        np.testing.assert_array_equal(prompts[0][257:], voice_tokens[-628:-2])
+        np.testing.assert_array_equal(prompts[1][257:-60], voice_tokens[-572:-2])
+        np.testing.assert_array_equal(prompts[1][-60:-1], np.concatenate(steps)[:59])
+
+    def test_max_coarse_history_can_be_set(self):
+        _, coarse_inputs, _ = self._run(100, voice=self.voice, max_coarse_history=60)
+
+        prompts = [x for x in coarse_inputs if x.shape[1] > 1]
+        self.assertEqual(prompts[-1].shape[1], 256 + 1 + 60)
+
+    def test_end_of_audio_is_kept(self):
+        for n_semantic in (1, 9, 20, 47, 100):
+            with self.subTest(n_semantic=n_semantic):
+                tokens, _, _ = self._run(n_semantic)
+                self.assertEqual(tokens.shape, (8, int(n_semantic * 75 / 49.9)))
+
+    def test_fine_stage_sees_voice(self):
+        tokens, _, fine_inputs = self._run(100, voice=self.voice)
+
+        np.testing.assert_array_equal(
+            fine_inputs[0][0, :512].T, self.voice["fine_prompt"][:, -512:]
+        )
+        self.assertEqual(tokens.shape, (8, 150))
+
+
 class TestLlamaModel(unittest.TestCase):
     @classmethod
     def setUpClass(cls):
