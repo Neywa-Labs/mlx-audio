@@ -3,6 +3,7 @@ import mlx.nn as nn
 import pytest
 
 from mlx_audio.lm.generate import StreamingDetokenizer, generate_step, stream_generate
+from mlx_audio.lm.sample_utils import make_sampler
 
 VOCAB = 17
 EOS = 5
@@ -403,3 +404,20 @@ def test_stream_generate_warns_when_model_is_near_the_wired_limit(monkeypatch):
 
     assert [r.token for r in responses] == [2, 3, 4]
     assert limits == [4 * gib, 0]
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+def test_low_top_p_samples_the_top_token_in_reduced_precision(dtype):
+    logits = mx.array([29, 32, 31, 30, -mx.inf], dtype=dtype)
+
+    class FixedModel(CycleModel):
+        def __call__(self, tokens, cache=None, input_embeddings=None):
+            return mx.broadcast_to(logits, (*tokens.shape, logits.size))
+
+    steps = generate_step(
+        mx.array([0]),
+        FixedModel(),
+        max_tokens=20,
+        sampler=make_sampler(temp=1.0, top_p=0.05),
+    )
+    assert [int(token) for token, _ in steps] == [1] * 20

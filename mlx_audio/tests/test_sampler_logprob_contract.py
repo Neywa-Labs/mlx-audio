@@ -1,8 +1,8 @@
 """make_sampler() samplers take log-probabilities, not raw logits.
 
-``apply_top_p`` assumes ``sum(exp(x)) == 1``; feeding raw
-logits leaves ``exp`` unnormalized and silently disables tail pruning while
-argmax/top_k/min_p keep working, so the regression is invisible without this scan.
+Filters that assume ``sum(exp(x)) == 1`` silently stop pruning the tail when fed
+raw logits while argmax/top_k/min_p keep working, so the regression is invisible
+without this scan.
 
 The scan walks model source files that import ``make_sampler`` from
 ``mlx_audio``, collects names bound to ``make_sampler(...)`` calls, and flags

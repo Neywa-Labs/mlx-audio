@@ -213,7 +213,9 @@ def apply_top_p(logprobs: mx.array, top_p: float) -> mx.array:
         token selected based on the top-p criterion.
     """
     # referenced implementation from https://github.com/huggingface/transformers/blob/main/src/transformers/generation/logits_process.py#L449-L460
-    probs = mx.exp(logprobs)
+    # Half-precision rounding can leave the total below 1 - top_p, which would mask
+    # every token, so renormalize in float32 before accumulating.
+    probs = mx.softmax(logprobs.astype(mx.float32), axis=-1)
     # sort in ascending order
     sorted_indices = mx.argsort(logprobs, axis=-1)
     sorted_probs = mx.take_along_axis(probs, sorted_indices, axis=-1)

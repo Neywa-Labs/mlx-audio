@@ -1,13 +1,13 @@
 """Contract tests for mlx_audio.lm.sample_utils samplers.
 
 ``make_sampler`` returns a sampler whose input must be normalized
-log-probabilities: ``apply_top_p``/``apply_min_p`` run ``exp``/``log`` over the
-input, so ``sum(exp(x))`` must already equal 1. Raw logits are silently wrong
-here, which is why callers normalize with ``log_softmax`` or
-``logits - logsumexp(logits)`` before sampling.
+log-probabilities, which is why callers normalize with ``log_softmax`` or
+``logits - logsumexp(logits)`` before sampling. ``apply_top_p`` only corrects
+the rounding left by doing that in half precision.
 """
 
 import mlx.core as mx
+import pytest
 
 from mlx_audio.lm.sample_utils import apply_top_p, make_sampler
 
@@ -41,6 +41,21 @@ def test_apply_top_p_tight_threshold_keeps_only_top_token():
     assert out[0].item() != -float("inf")
     assert out[1].item() == -float("inf")
     assert out[2].item() == -float("inf")
+
+
+@pytest.mark.parametrize("dtype", [mx.float16, mx.bfloat16, mx.float32])
+def test_apply_top_p_keeps_top_token_in_reduced_precision(dtype):
+    """Rounded bfloat16 log-probs here sum to less than 1 - top_p."""
+    logits = mx.array(
+        [[29, 32, 31, 30, -mx.inf], [31, 30, 29, 32, -mx.inf]], dtype=dtype
+    )
+    logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+    out = apply_top_p(logprobs, top_p=0.05)
+    assert out.dtype == dtype
+    assert mx.isfinite(out).tolist() == [
+        [False, True, False, False, False],
+        [False, False, False, True, False],
+    ]
 
 
 def test_make_sampler_top_p_only_draws_from_nucleus():
