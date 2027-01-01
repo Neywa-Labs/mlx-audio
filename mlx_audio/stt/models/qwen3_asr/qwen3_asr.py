@@ -1313,6 +1313,10 @@ class Qwen3ASRModel(nn.Module):
         pbar.close()
         return texts, gen_tokens, prompt_tokens, processed
 
+    def _penalty_history(self, prompt: mx.array) -> mx.array:
+        """The prompt tokens that logits processors see before decoding starts."""
+        return prompt
+
     def _decode_rows(
         self,
         audios,
@@ -1340,7 +1344,7 @@ class Qwen3ASRModel(nn.Module):
             input_ids = self._build_prompt(num_audio_tokens, language, system_prompt)
             embeds.append(self._build_inputs_embeds(input_ids, audio_features)[0])
             if histories is not None:
-                histories.append(input_ids[0])
+                histories.append(self._penalty_history(input_ids[0]))
             # Encode one row at a time and release the encoder's buffers
             # before the next, as the single-row path does.
             mx.eval(embeds[-1])

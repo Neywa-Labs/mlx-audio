@@ -171,6 +171,9 @@ def configure_packed_modules(
 class PhononASRModel(Qwen3ASRModel):
     """Qwen3-ASR with Phonon's exact prompt-head-elision decode path."""
 
+    def _penalty_history(self, prompt: mx.array) -> mx.array:
+        return prompt[-1:]
+
     def stream_generate(
         self,
         audio,
@@ -222,7 +225,7 @@ class PhononASRModel(Qwen3ASRModel):
             if self.lm_head is not None
             else self.model.embed_tokens.as_linear(hidden)[:, -1, :]
         )
-        history = prompt[-1:]
+        history = self._penalty_history(prompt)
 
         def process(current_logits: mx.array) -> mx.array:
             if logits_processors:
