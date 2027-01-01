@@ -91,6 +91,99 @@ class TestRopeSafe(unittest.TestCase):
         )
 
 
+class TestTokenLogprobs(unittest.TestCase):
+    def test_sequential_scores_follow_selected_tokens_and_language_prefix(self):
+        model = _make_minimal_model()
+        model._tokenizer.decode = Mock(return_value="language English<asr_text>Hi")
+        model.stream_generate = Mock(
+            return_value=[(1, mx.array([-0.2, -1.5])), (0, mx.array([-0.5, -0.9]))]
+        )
+        audio = np.zeros(16000)
+        plain = model.generate(audio)
+        self.assertNotIn("token_logprobs", plain.segments[0])
+        result = model.generate(audio, return_logprobs=True)
+        self.assertEqual(result.text, plain.text)
+        self.assertEqual(result.text, "Hi")
+        segment = result.segments[0]
+        self.assertEqual(segment["token_ids"], [1, 0])
+        self.assertEqual(segment["token_logprobs"], [-1.5, -0.5])
+        self.assertEqual(segment["avg_logprob"], -1.0)
+        self.assertEqual(segment["min_logprob"], -1.5)
+
+    def test_reduced_precision_scores_are_normalized_without_resampling(self):
+        model = _make_minimal_model()
+        for dtype in (mx.float16, mx.bfloat16):
+            with self.subTest(dtype=dtype):
+                # A large common offset can round the log normalizer to the max.
+                logits = mx.array([64, 60], dtype=dtype)
+                scores = logits - mx.logsumexp(logits)
+                model.stream_generate = Mock(return_value=[(0, scores)])
+                result = model.generate(np.zeros(16000), return_logprobs=True)
+                self.assertEqual(result.segments[0]["token_ids"], [0])
+                self.assertAlmostEqual(
+                    result.segments[0]["avg_logprob"], -np.logaddexp(0, -4), places=6
+                )
+
+    def test_cpu_scores_include_the_tail_of_a_large_vocabulary(self):
+        # Each tail probability is smaller than float32 epsilon, but their
+        # combined mass still changes the score of the selected token.
+        with mx.stream(mx.cpu):
+            model = _make_minimal_model()
+            scores = mx.full((151936,), -18, dtype=mx.bfloat16)
+            scores[0] = 0
+            model.stream_generate = Mock(return_value=[(0, scores)])
+            result = model.generate(np.zeros(16000), return_logprobs=True)
+            expected = -np.log1p((scores.size - 1) * np.exp(-18))
+            self.assertAlmostEqual(
+                result.segments[0]["avg_logprob"], expected, places=7
+            )
+
+    def test_batch_scores_follow_each_row_until_eos_or_token_limit(self):
+        model = _make_minimal_model()
+        # Alternate logits across rows and steps. The sampler deliberately
+        # picks some non-argmax tokens and runs one step ahead of the output.
+        model._eos_token_ids = lambda: {2}
+        model.lm_head = lambda hidden: mx.array(
+            [[[1.0, 2.0, -100]], [[3.0, 1.0, -100]]]
+        )[: hidden.shape[0]]
+        model._forward_with_embeds = lambda embeds, cache: mx.array(
+            [[[3.0, 0.0, -100]], [[0.0, 4.0, -100]]]
+        )[: embeds.shape[0]]
+        choices = iter([[0, 1], [1, 2], [0, 0], [2], [0]])
+        with patch(
+            "mlx_audio.lm.sample_utils.make_sampler",
+            return_value=lambda probs: mx.array(next(choices)),
+        ):
+            result = model.generate(
+                np.zeros(48000),
+                language="English",
+                chunk_duration=1,
+                batch_size=2,
+                max_tokens=2,
+                return_logprobs=True,
+            )
+
+        first, second, empty = result.segments
+        self.assertEqual(result.generation_tokens, 3)
+        self.assertEqual(first["token_ids"], [0, 1])
+        self.assertEqual(second["token_ids"], [1])
+        np.testing.assert_allclose(
+            first["token_logprobs"], -np.logaddexp(0, [1, 3]), rtol=1e-6
+        )
+        np.testing.assert_allclose(
+            second["token_logprobs"], [-np.logaddexp(0, 2)], rtol=1e-6
+        )
+        self.assertEqual(empty["token_logprobs"], [])
+        self.assertIsNone(empty["avg_logprob"])
+        self.assertIsNone(empty["min_logprob"])
+
+    def test_streaming_scores_use_low_level_api(self):
+        with self.assertRaisesRegex(ValueError, "stream_generate"):
+            _make_minimal_model().generate(
+                np.zeros(16000), stream=True, return_logprobs=True
+            )
+
+
 class TestBatchedGeneration(unittest.TestCase):
     def make_minimal_model(self):
         return _make_minimal_model()
@@ -379,6 +472,40 @@ class TestBatchedRowsMatchSingleRows(unittest.TestCase):
         self.assertEqual(prompt_tokens, lengths)
         self.assertTrue(any(texts), "the tiny model should emit some tokens")
 
+    def test_scores_stay_with_their_row(self):
+        model = _make_tiny_text_model()
+        # A different token is EOS at each length, so rows finish at different
+        # steps and the batch is reordered and filtered along the way.
+        model._eos_token_ids = lambda: set(range(0, 128, 7))
+        chunks = [
+            (np.full(n, row, dtype=np.float32), 0.0)
+            for row, n in enumerate([5, 17, 9, 30, 2])
+        ]
+
+        def scores(chunks, batch_size):
+            rows = [[] for _ in chunks]
+            model._generate_chunks_batched(
+                chunks,
+                max_tokens=12,
+                sampler=make_sampler(temp=0),
+                logits_processors=None,
+                language="en",
+                system_prompt=None,
+                batch_size=batch_size,
+                verbose=False,
+                token_scores=rows,
+            )
+            return rows
+
+        alone = [scores([chunk], 1)[0] for chunk in chunks]
+        together = scores(chunks, 5)
+        self.assertGreater(len({len(row) for row in alone}), 1)
+        for row, expected in zip(together, alone):
+            self.assertEqual([t for t, _ in row], [t for t, _ in expected])
+            np.testing.assert_allclose(
+                [score for _, score in row], [score for _, score in expected], atol=1e-4
+            )
+
     def test_prefill_allocates_the_cache_once(self):
         # A cache grown piece by piece leaves each outgrown buffer in MLX's
         # buffer cache.
@@ -454,7 +581,8 @@ class TestBatchedRowsMatchSingleRows(unittest.TestCase):
 
         def decode_rows(audios, languages, **kwargs):
             groups.append([len(audio) for audio in audios])
-            return [[len(audio)] for audio in audios], [len(a) for a in audios]
+            lengths = [len(audio) for audio in audios]
+            return [[n] for n in lengths], lengths, None
 
         model._decode_rows = decode_rows
         lengths = [1, 5, 3, 4]
@@ -523,6 +651,26 @@ class TestBatchedListGeneration(unittest.TestCase):
         )
         self.assertEqual(outputs[1].language, ["French"])
         self.assertEqual(outputs[2].language, ["German"])
+
+    def test_list_reports_each_inputs_own_token_scores(self):
+        model = _make_minimal_model()
+
+        def decode_rows(audios, languages, *, return_scores, **kwargs):
+            lengths = [len(audio) // 16000 for audio in audios]
+            self.assertTrue(return_scores)
+            return [[n] for n in lengths], lengths, [[-float(n)] for n in lengths]
+
+        model._decode_rows = decode_rows
+        outputs = model.generate(
+            [np.zeros(16000), np.zeros(48000), np.zeros(32000)],
+            batch_size=2,
+            language="English",
+            return_logprobs=True,
+        )
+
+        segments = [output.segments[0] for output in outputs]
+        self.assertEqual([s["token_ids"] for s in segments], [[1], [3], [2]])
+        self.assertEqual([s["avg_logprob"] for s in segments], [-1.0, -3.0, -2.0])
 
     def test_batch_size_one_keeps_one_input_at_a_time(self):
         model = _make_minimal_model()
@@ -864,6 +1012,56 @@ class TestPerChunkLanguage(unittest.TestCase):
             [(result.text, result.language) for result in results],
             [("", None), ("hello", "English"), ("", "English")],
         )
+
+    def _stream_pieces(self, pieces):
+        model = _make_minimal_model()
+        model._tokenizer.decode = lambda ids: "".join(pieces[i] for i in ids)
+        model.stream_generate = Mock(
+            return_value=iter((i, None) for i in range(len(pieces)))
+        )
+        return list(model.stream_transcribe(np.zeros(16000)))
+
+    def test_streaming_language_header_ends_at_marker(self):
+        for pieces, language in [
+            (["language", " Canton", "ese", "<asr_text>"], "Cantonese"),
+            (["language", " Maced", "onian", "<asr_text>"], "Macedonian"),
+            (["language English", "<asr_text>"], "English"),
+            (["language", " Klingon", "<asr_text>"], "Klingon"),
+            ([], None),
+        ]:
+            with self.subTest(language=language):
+                results = self._stream_pieces(pieces + ["hello", " world"])
+
+                self.assertEqual([r.text for r in results], ["hello", " world", ""])
+                self.assertEqual([r.language for r in results], [language] * 3)
+                self.assertEqual(results[-1].generation_tokens, 2)
+
+    def test_streaming_cut_off_in_language_header(self):
+        for pieces in [
+            ["language"],
+            ["language", " Canton"],
+            ["language", " Canton", "ese"],
+            ["language", " None"],
+            ["language", " English", "<asr_"],
+        ]:
+            with self.subTest(pieces=pieces):
+                results = self._stream_pieces(pieces)
+                self.assertEqual([r.text for r in results], [""])
+                self.assertTrue(results[0].is_final)
+                self.assertEqual(results[0].generation_tokens, 0)
+
+    def test_streaming_untagged_text_resembling_language_header(self):
+        for pieces in [
+            ["lang"],
+            ["language", " model"],
+            ["language", " translation", "."],
+            ["language", " English", "."],
+        ]:
+            with self.subTest(pieces=pieces):
+                results = self._stream_pieces(pieces)
+                self.assertEqual("".join(r.text for r in results), "".join(pieces))
+                self.assertTrue(all(r.language is None for r in results))
+                self.assertEqual(results[-1].generation_tokens, len(pieces))
 
     def test_streaming_finalized_text_keeps_chunk_language(self):
         for language, tokens, expected_language in (

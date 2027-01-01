@@ -1,6 +1,7 @@
 import unittest
 
 import mlx.core as mx
+import mlx.nn as nn
 import numpy as np
 
 from mlx_audio.tts.models.zonos2.config import Zonos2Config
@@ -271,6 +272,45 @@ class TestZonos2TextNorm(unittest.TestCase):
             "Mix one half cup on june thirteenth twenty twenty six.",
         )
 
+    def test_preposition_in_is_not_an_inch(self):
+        normalizer = TTSTextNormalizer()
+        for text, expected in (
+            ("1 in 5 adults", "one in five adults"),
+            ("1 IN 5", "one in five"),
+            ("Sales rose by 2 in April.", "Sales rose by two in April."),
+            ("2 in in-person classes", "two in in-person classes"),
+            ("We have 2 in stock.", "We have two in stock."),
+            ("It's 5 in the morning.", "It's five in the morning."),
+            ("It is 6 in wide.", "It is six inches wide."),
+            ("8.5 in x 11 in", "eight point five inches x eleven inches"),
+            ("Cut it to 5 in, then sand.", "Cut it to five inches, then sand."),
+            ("Height: 5 in\nWidth: 3in", "Height: five inches Width: three inches"),
+            ("2 in of snow", "two inches of snow"),
+            ("Trim 5 in and sand it.", "Trim five inches and sand it."),
+            ("Hang it 6 in from the wall.", "Hang it six inches from the wall."),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalizer.normalize(text, "en"), expected)
+
+    def test_inches_in_compound_measurements(self):
+        normalizer = TTSTextNormalizer()
+        for text, expected in (
+            ("8.5 in x 11 in paper", "eight point five inches x eleven inches paper"),
+            ("4 in by 6 in photos", "four inches by six inches photos"),
+            ("3 in × 1 in labels", "three inches × one inch labels"),
+            ("5 ft 10 in is his height.", "five feet ten inches is his height."),
+            ("The hole is 6 in in diameter.", "The hole is six inches in diameter."),
+        ):
+            with self.subTest(text=text):
+                self.assertEqual(normalizer.normalize(text, "en"), expected)
+
+    def test_uppercase_g_is_not_grams(self):
+        normalizer = TTSTextNormalizer()
+        self.assertEqual(normalizer.normalize("A 5G phone", "en"), "A 5G phone")
+        self.assertEqual(
+            normalizer.normalize("Add 5g of salt", "en"), "Add five grams of salt"
+        )
+
     def test_bare_time_keeps_space_before_next_word(self):
         normalizer = TTSTextNormalizer()
         # Without am/pm, the space after the time is not part of the match, so the
@@ -375,6 +415,30 @@ class TestZonos2Model(unittest.TestCase):
 
     def test_preserves_ref_audio_paths_for_speaker_encoder(self):
         self.assertTrue(Model.preserve_ref_audio_path)
+
+    def test_quantized_speaker_projections_preserve_fractional_embeddings(self):
+        for mode, lda_dim in (("affine", None), ("mxfp4", 64)):
+            with self.subTest(mode=mode, lda_dim=lda_dim):
+                cfg = _tiny_config()
+                cfg.speaker_enabled = True
+                cfg.speaker_embedding_dim = 64
+                cfg.speaker_lda_dim = lda_dim
+                model = Model(cfg)
+                nn.quantize(
+                    model,
+                    bits=4,
+                    mode=mode,
+                    class_predicate=lambda path, _: path.startswith("speaker_"),
+                )
+                embedding = mx.linspace(-0.5, 0.5, 64)[None, :]
+                expected = embedding
+                if lda_dim is not None:
+                    expected = model.speaker_lda_projection(expected)
+                x = mx.zeros((1, 3, cfg.dim), dtype=mx.bfloat16)
+                expected = model.speaker_projection(expected).astype(x.dtype)
+                result = model._inject_speaker(x, embedding, 1)
+                self.assertEqual(result.dtype, x.dtype)
+                self.assertTrue(mx.array_equal(result[:, 1], expected).item())
 
     def test_rejects_ref_audio_and_precomputed_speaker_embedding_together(self):
         model = Model(_tiny_config())

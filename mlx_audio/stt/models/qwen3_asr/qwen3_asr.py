@@ -113,6 +113,16 @@ def _is_latin_letter(char: str) -> bool:
     return char.isalpha() and "LATIN" in unicodedata.name(char, "")
 
 
+def _token_scores(pairs: list[tuple[int, float]]) -> dict:
+    logprobs = [score for _, score in pairs]
+    return {
+        "token_ids": [token for token, _ in pairs],
+        "token_logprobs": logprobs,
+        "avg_logprob": sum(logprobs) / len(logprobs) if logprobs else None,
+        "min_logprob": min(logprobs, default=None),
+    }
+
+
 def _join_chunk_texts(texts: List[str], languages: List[Optional[str]]) -> str:
     """Join chunks, preserving spaces between Latin words even in CJK speech."""
     out = ""
@@ -999,6 +1009,24 @@ class Qwen3ASRModel(nn.Module):
         supported = getattr(config, "support_languages", None)
         return normalize_language(language, supported)
 
+    def _is_truncated_language_header(self, text: str) -> bool:
+        """Only discard buffered text that could still form a known header."""
+        keyword, _, suffix = text.partition(" ")
+        if keyword != "language" or "<asr_text>" in suffix:
+            return False
+        if not suffix:
+            return True
+
+        config = getattr(self, "config", None)
+        supported = (
+            getattr(config, "support_languages", None) or _LANGUAGE_CODES.values()
+        )
+        suffix = suffix.lower()
+        return any(
+            f"{name.lower()}<asr_text>".startswith(suffix)
+            for name in (*supported, "None")
+        )
+
     def extract_language(
         self,
         text: str,
@@ -1162,6 +1190,7 @@ class Qwen3ASRModel(nn.Module):
         prefill_step_size: int = 2048,
         verbose: bool = False,
         system_prompt: str | None = None,
+        token_scores: Optional[list[tuple[int, float]]] = None,
     ) -> Tuple[str, int, int]:
         """Generate transcription for a single audio chunk.
 
@@ -1171,7 +1200,7 @@ class Qwen3ASRModel(nn.Module):
         generated_tokens = []
         prompt_tokens = 0
 
-        for token, _ in self.stream_generate(
+        for token, logprobs in self.stream_generate(
             audio_chunk,
             max_tokens=max_tokens,
             sampler=sampler,
@@ -1188,7 +1217,20 @@ class Qwen3ASRModel(nn.Module):
                     num_audio_tokens, language, system_prompt
                 )
                 prompt_tokens = input_ids.shape[1]
-            generated_tokens.append(int(token))
+            token = int(token)
+            generated_tokens.append(token)
+            if token_scores is not None:
+                # generate_step may subtract a rounded half-precision normalizer.
+                # Correct only the reported score, leaving the sampled IDs intact.
+                if logprobs.dtype in (mx.float16, mx.bfloat16):
+                    # On CPU a float32 reduction can lose the combined mass of
+                    # many unlikely tokens. Metal supports up to float32.
+                    dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
+                    scores = logprobs.astype(dtype)
+                    selected = scores[token] - mx.logsumexp(scores)
+                else:
+                    selected = logprobs[token]
+                token_scores.append((token, selected.item()))
 
         text = self._tokenizer.decode(generated_tokens, skip_special_tokens=True)
         return text, prompt_tokens, len(generated_tokens)
@@ -1205,6 +1247,7 @@ class Qwen3ASRModel(nn.Module):
         batch_size,
         verbose,
         prefill_step_size: int = 2048,
+        token_scores: Optional[list[list[tuple[int, float]]]] = None,
     ):
         """Transcribe chunks together, ``batch_size`` rows at a time.
 
@@ -1216,6 +1259,8 @@ class Qwen3ASRModel(nn.Module):
         leaves the batch once it emits EOS.
 
         ``language`` is one value for every chunk or a list with one per chunk.
+        ``token_scores``, if given, holds one list per chunk, which receives the
+        chunk's (token id, log probability) pairs.
         """
         count = len(chunks)
         if isinstance(language, (list, tuple)):
@@ -1239,7 +1284,7 @@ class Qwen3ASRModel(nn.Module):
         pbar = tqdm(total=count, desc="Processing chunks", disable=not verbose)
         for b0 in range(0, count, batch_size):
             rows = order[b0 : b0 + batch_size]
-            token_ids, lengths = self._decode_rows(
+            token_ids, lengths, scores = self._decode_rows(
                 [chunks[i][0] for i in rows],
                 [languages[i] for i in rows],
                 max_tokens=max_tokens,
@@ -1247,7 +1292,11 @@ class Qwen3ASRModel(nn.Module):
                 logits_processors=logits_processors,
                 system_prompt=system_prompt,
                 prefill_step_size=prefill_step_size,
+                return_scores=token_scores is not None,
             )
+            if token_scores is not None:
+                for i, ids, row_scores in zip(rows, token_ids, scores):
+                    token_scores[i].extend(zip(ids, row_scores))
             for i, ids, length in zip(rows, token_ids, lengths):
                 texts[i] = self._tokenizer.decode(ids, skip_special_tokens=True)
                 gen_tokens[i] = len(ids)
@@ -1268,11 +1317,12 @@ class Qwen3ASRModel(nn.Module):
         logits_processors,
         system_prompt,
         prefill_step_size,
+        return_scores=False,
     ):
         """Decode several chunks as one batch.
 
-        Returns each row's generated token ids (EOS excluded) and its prompt
-        length.
+        Returns each row's generated token ids (EOS excluded), its prompt
+        length and, with ``return_scores``, the log probability of each token.
         """
         from mlx_audio.lm.models.cache import BatchKVCache
 
@@ -1337,13 +1387,20 @@ class Qwen3ASRModel(nn.Module):
                 logits = mx.concatenate(rows, axis=0)
             # Float32 normalization preserves close logits and the nucleus mass.
             logits = logits.astype(mx.float32)
-            return sampler(logits - mx.logsumexp(logits, axis=-1, keepdims=True))
+            logprobs = logits - mx.logsumexp(logits, axis=-1, keepdims=True)
+            ids = sampler(logprobs)
+            if not return_scores:
+                mx.async_eval(ids)
+                return ids, None
+            scores = mx.take_along_axis(logprobs, ids[:, None], axis=-1).squeeze(-1)
+            mx.async_eval(ids, scores)
+            return ids, scores
 
         eos_token_ids = self._eos_token_ids()
         active = list(range(len(audios)))
         out_ids = [[] for _ in audios]
-        y = next_token(logits)
-        mx.async_eval(y)
+        out_scores = [[] for _ in audios]
+        y, scores = next_token(logits)
         for step in range(max_tokens):
             if histories is not None:
                 histories = [
@@ -1356,13 +1413,15 @@ class Qwen3ASRModel(nn.Module):
             next_logits = self._forward_with_embeds(
                 self.model.embed_tokens(y[:, None]), cache
             )
-            next_y = next_token(next_logits[:, -1, :])
-            mx.async_eval(next_y)
+            next_y, next_scores = next_token(next_logits[:, -1, :])
 
             keep = []
+            step_scores = scores.tolist() if return_scores else None
             for i, token in enumerate(y.tolist()):
                 if token not in eos_token_ids:
                     out_ids[active[i]].append(token)
+                    if return_scores:
+                        out_scores[active[i]].append(step_scores[i])
                     keep.append(i)
             if not keep:
                 break
@@ -1372,15 +1431,17 @@ class Qwen3ASRModel(nn.Module):
                 for c in cache:
                     c.filter(index)
                 next_y = next_y[index]
+                if return_scores:
+                    next_scores = next_scores[index]
                 active = [active[i] for i in keep]
                 if histories is not None:
                     histories = [histories[i] for i in keep]
-            y = next_y
+            y, scores = next_y, next_scores
             if step % 256 == 0:
                 # Release outgrown cache buffers, as generate_step does.
                 mx.clear_cache()
 
-        return out_ids, lengths
+        return out_ids, lengths, out_scores
 
     def generate(
         self,
@@ -1403,6 +1464,7 @@ class Qwen3ASRModel(nn.Module):
         stream: bool = False,
         system_prompt: str | None = None,
         hotwords: Optional[List[str]] = None,
+        return_logprobs: bool = False,
         **kwargs,
     ) -> Union[STTOutput, List[STTOutput], Generator[StreamingResult, None, None]]:
         """Generate transcription from one audio input or a list of inputs.
@@ -1418,7 +1480,13 @@ class Qwen3ASRModel(nn.Module):
             min_chunk_duration: Minimum chunk duration in seconds (default: 1.0).
             stream: If True, return a generator that yields tokens as they are generated.
             hotwords: Optional vocabulary/hotword list, folded into ``system_prompt``.
+            return_logprobs: Include generated token IDs, selected log probabilities
+                and their mean and minimum in non-streaming segments.
         """
+        if stream and return_logprobs:
+            raise ValueError(
+                "Use stream_generate() for streaming token log probabilities"
+            )
         if not isinstance(audio, list):
             if isinstance(language, list):
                 if len(language) != 1:
@@ -1445,6 +1513,7 @@ class Qwen3ASRModel(nn.Module):
                 stream=stream,
                 system_prompt=system_prompt,
                 hotwords=hotwords,
+                return_logprobs=return_logprobs,
                 **kwargs,
             )
 
@@ -1482,6 +1551,7 @@ class Qwen3ASRModel(nn.Module):
                 verbose=verbose,
                 system_prompt=system_prompt,
                 hotwords=hotwords,
+                return_logprobs=return_logprobs,
             )
 
         return [
@@ -1504,6 +1574,7 @@ class Qwen3ASRModel(nn.Module):
                 stream=False,
                 system_prompt=system_prompt,
                 hotwords=hotwords,
+                return_logprobs=return_logprobs,
                 **kwargs,
             )
             for audio_input, input_language in zip(audio, languages)
@@ -1530,6 +1601,7 @@ class Qwen3ASRModel(nn.Module):
         stream: bool = False,
         system_prompt: str | None = None,
         hotwords: Optional[List[str]] = None,
+        return_logprobs: bool = False,
         **kwargs,
     ) -> Union[STTOutput, Generator[StreamingResult, None, None]]:
         """Generate transcription from one audio input."""
@@ -1583,6 +1655,7 @@ class Qwen3ASRModel(nn.Module):
 
         results = []
         if max_tokens > 0 and batch_size > 1 and len(chunks) > 1:
+            batch_scores = [[] for _ in chunks] if return_logprobs else None
             texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
                 chunks,
                 max_tokens=max_tokens,
@@ -1593,12 +1666,24 @@ class Qwen3ASRModel(nn.Module):
                 batch_size=batch_size,
                 verbose=verbose,
                 prefill_step_size=prefill_step_size,
+                token_scores=batch_scores,
             )
-            for (_, offset_sec), chunk_end, text, pt, gt, was_processed in zip(
-                chunks, chunk_end_times, texts, prompt_toks, gen_toks, processed
+            for i, ((_, offset_sec), chunk_end) in enumerate(
+                zip(chunks, chunk_end_times)
             ):
-                if was_processed:
-                    results.append((text, language, offset_sec, chunk_end, pt, gt))
+                if processed[i]:
+                    scores = batch_scores[i] if return_logprobs else None
+                    results.append(
+                        (
+                            texts[i],
+                            language,
+                            offset_sec,
+                            chunk_end,
+                            prompt_toks[i],
+                            gen_toks[i],
+                            scores,
+                        )
+                    )
             chunks = []  # skip the sequential loop below
 
         chunk_iter = tqdm(
@@ -1608,6 +1693,7 @@ class Qwen3ASRModel(nn.Module):
             disable=not verbose or len(chunks) == 1,
         )
         for (chunk_audio, offset_sec), chunk_end in chunk_iter:
+            scores = [] if return_logprobs else None
             text, prompt_toks, gen_toks = self._generate_single_chunk(
                 chunk_audio,
                 max_tokens=max_tokens,
@@ -1618,9 +1704,10 @@ class Qwen3ASRModel(nn.Module):
                 verbose=verbose
                 and len(chunks) == 1,  # Only show inner progress for single chunk
                 system_prompt=system_prompt,
+                token_scores=scores,
             )
             results.append(
-                (text, language, offset_sec, chunk_end, prompt_toks, gen_toks)
+                (text, language, offset_sec, chunk_end, prompt_toks, gen_toks, scores)
             )
 
             # Clear cache between chunks
@@ -1648,6 +1735,7 @@ class Qwen3ASRModel(nn.Module):
         verbose,
         system_prompt,
         hotwords,
+        return_logprobs=False,
     ) -> List[STTOutput]:
         """Transcribe several inputs, decoding the chunks of all of them together.
 
@@ -1680,6 +1768,7 @@ class Qwen3ASRModel(nn.Module):
             repetition_penalty,
             repetition_context_size,
         )
+        batch_scores = [[] for _ in chunks] if return_logprobs else None
         texts, gen_toks, prompt_toks, processed = self._generate_chunks_batched(
             chunks,
             max_tokens=max_tokens,
@@ -1690,21 +1779,24 @@ class Qwen3ASRModel(nn.Module):
             batch_size=batch_size,
             verbose=verbose,
             prefill_step_size=prefill_step_size,
+            token_scores=batch_scores,
         )
 
         results = [[] for _ in audios]
-        for owner, (_, offset_sec), chunk_end, language, text, pt, gt, done in zip(
-            owners,
-            chunks,
-            chunk_ends,
-            chunk_languages,
-            texts,
-            prompt_toks,
-            gen_toks,
-            processed,
-        ):
-            if done:
-                results[owner].append((text, language, offset_sec, chunk_end, pt, gt))
+        for i, (owner, (_, offset_sec)) in enumerate(zip(owners, chunks)):
+            if processed[i]:
+                scores = batch_scores[i] if return_logprobs else None
+                results[owner].append(
+                    (
+                        texts[i],
+                        chunk_languages[i],
+                        offset_sec,
+                        chunk_ends[i],
+                        prompt_toks[i],
+                        gen_toks[i],
+                        scores,
+                    )
+                )
         elapsed = time.time() - start_time
         return [self._chunk_output(rows, elapsed) for rows in results]
 
@@ -1764,13 +1856,13 @@ class Qwen3ASRModel(nn.Module):
         """Build one input's output from its chunks' results, in chunk order.
 
         ``results`` holds (text, language, start, end, prompt tokens,
-        generation tokens) per chunk.
+        generation tokens, token scores or None) per chunk.
         """
         texts = []
         segments = []
         total_prompt_tokens = 0
         total_generation_tokens = 0
-        for text, language, start, end, prompt_toks, gen_toks in results:
+        for text, language, start, end, prompt_toks, gen_toks, scores in results:
             # Detect per chunk; the request's language must stay unset so that
             # later chunks are auto-detected too.
             chunk_language = language
@@ -1782,6 +1874,8 @@ class Qwen3ASRModel(nn.Module):
             segments.append(
                 {"text": text, "language": chunk_language, "start": start, "end": end}
             )
+            if scores is not None:
+                segments[-1].update(_token_scores(scores))
 
         languages = [segment["language"] for segment in segments]
         return STTOutput(
@@ -1884,7 +1978,7 @@ class Qwen3ASRModel(nn.Module):
             is_last_chunk = chunk_idx == len(chunks) - 1
             token_count = 0
             chunk_language = language
-            language_tokens = []
+            reading_header = language is None
             detokenizer = StreamingDetokenizer(self._tokenizer)
 
             # Get prompt tokens for this chunk
@@ -1893,30 +1987,34 @@ class Qwen3ASRModel(nn.Module):
             chunk_prompt_tokens = input_ids.shape[1]
             total_prompt_tokens += chunk_prompt_tokens
 
-            for i, (token, _) in enumerate(
-                self.stream_generate(
-                    chunk_audio,
-                    max_tokens=max_tokens,
-                    sampler=sampler,
-                    logits_processors=logits_processors,
-                    language=language,
-                    prefill_step_size=prefill_step_size,
-                    verbose=verbose and len(chunks) == 1,
-                    system_prompt=system_prompt,
-                )
+            for token, _ in self.stream_generate(
+                chunk_audio,
+                max_tokens=max_tokens,
+                sampler=sampler,
+                logits_processors=logits_processors,
+                language=language,
+                prefill_step_size=prefill_step_size,
+                verbose=verbose and len(chunks) == 1,
+                system_prompt=system_prompt,
             ):
-                token = int(token)
-
-                if language is None and i <= 2:
-                    language_tokens.append(token)
-                    language_accumulator = self._tokenizer.decode(language_tokens)
-                    if "<asr_text>" in language_accumulator:
-                        chunk_language, _ = self.extract_language(language_accumulator)
-                    continue
-
                 token_count += 1
-                detokenizer.add_token(token)
-                text = detokenizer.last_segment
+                detokenizer.add_token(int(token))
+                if reading_header:
+                    prefix = detokenizer.text
+                    if "language ".startswith(prefix):
+                        continue
+                    if prefix.startswith("language ") and "<asr_text>" in prefix:
+                        chunk_language, text = self.extract_language(
+                            detokenizer.last_segment
+                        )
+                        token_count = 1 if text else 0
+                    elif prefix.startswith("language ") and prefix.count(" ") == 1:
+                        continue
+                    else:
+                        text = detokenizer.last_segment
+                    reading_header = False
+                else:
+                    text = detokenizer.last_segment
                 if not text:
                     continue
 
@@ -1929,7 +2027,9 @@ class Qwen3ASRModel(nn.Module):
                 )
 
             detokenizer.finalize()
-            if text := detokenizer.last_segment:
+            if reading_header and self._is_truncated_language_header(detokenizer.text):
+                token_count = 0
+            elif text := detokenizer.last_segment:
                 yield StreamingResult(
                     text=text,
                     is_final=False,

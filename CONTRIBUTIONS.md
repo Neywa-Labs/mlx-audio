@@ -2,6 +2,12 @@
 
 This file acknowledges the original authors and contributors of models ported to mlx-audio.
 
+## Caramel-2 (Text-to-Speech)
+
+- **Original**: [Caramel-2](https://huggingface.co/naklecha/caramel-2) by [Cloudy](https://cloudy.so)
+- **Copyright**: 2026 Cloudy Softwares Inc.
+- **License**: [Apache 2.0](mlx_audio/tts/models/caramel/README.md#license)
+
 ## HunyuanVideo-Foley (Video-to-Audio)
 
 - **Original**: [Tencent-Hunyuan/HunyuanVideo-Foley](https://github.com/Tencent-Hunyuan/HunyuanVideo-Foley)
@@ -44,6 +50,13 @@ This file acknowledges the original authors and contributors of models ported to
 - **License**: [OpenMDW-1.1](https://huggingface.co/nvidia/NVIDIA-NemotronLabs-RE-USE/blob/main/LICENSE)
 - **MLX Port**: Native convolutional encoder/decoders and bidirectional Mamba-1 with a Metal selective scan.
 
+## Inworld Voice Isolator (Voice Isolation)
+
+- **Original**: [inworld-ai/voice-isolator](https://github.com/inworld-ai/voice-isolator); weights at [inworld/voice-isolator](https://huggingface.co/inworld/voice-isolator)
+- **Copyright**: Inworld AI
+- **License**: Apache-2.0 (code and weights)
+- **MLX Port**: Native band-split dual-path network (rotary time attention and Mamba-1 with a Metal selective scan), offline and streaming.
+
 ## Nemotron 3.5 Transcribe (Speech-to-Text)
 
 - **Original**: NVIDIA Nemotron-3.5-Transcribe-30B-A4B-EA; [NeMo Speech](https://github.com/NVIDIA-NeMo/Speech)
@@ -78,3 +91,9 @@ This file acknowledges the original authors and contributors of models ported to
 - **Copyright**: Fermion Research; NVIDIA
 - **License**: Apache-2.0 (adapted code); CC-BY-4.0 (weights)
 - **MLX Port**: [@atesahmet0](https://github.com/atesahmet0)
+
+## Libra-TTS (Text-to-Speech)
+
+- **Original**: [Ekam/Libra-TTS](https://huggingface.co/Ekam/Libra-TTS) · [ekambrar100/Libra-TTS](https://github.com/ekambrar100/Libra-TTS)
+- **License**: Apache-2.0 (code and weights)
+- **Base Architecture**: Distilled from Qwen3-TTS-12Hz-1.7B with bundled 12 Hz causal codec decoder

@@ -173,7 +173,9 @@ def detect_speech_boundaries(
     start = max(0, np.argmax(speech_mask) * step_size - margin)
     end = min(
         len(wav),
-        (len(speech_mask) - 1 - np.argmax(speech_mask[::-1])) * step_size + margin,
+        (len(speech_mask) - 1 - np.argmax(speech_mask[::-1])) * step_size
+        + window_size
+        + margin,
     )
 
     return start, end

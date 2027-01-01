@@ -29,6 +29,8 @@ _AMBIGUOUS_FAMILIES = frozenset({"llama", "qwen3", "dense"})
 def model_type_from_config(config: dict) -> Optional[str]:
     """Resolve audio architectures from explicit types or distinctive config fields."""
     model_type = config.get("model_type") or config.get("architecture")
+    if model_type is None and config.get("model") == "caramel-2":
+        return "caramel"
     if model_type is None and config.get("model") == "ace-music-v1-flash":
         return "ace_music"
     if model_type in {None, "parakeet"} and isinstance(
@@ -44,6 +46,8 @@ def model_type_from_config(config: dict) -> Optional[str]:
         return "nemotron_reuse"
     if model_type is None and config.get("format") == "mtsidon":
         return "mt_sidon"
+    if model_type is None and config.get("model_name") == "LLaDA3.0-Live":
+        return "llada3_live"
     if model_type is None and {"flow_lm", "mimi"}.issubset(config):
         return "pocket_tts"
     if model_type in {None, "qwen2", "mimo_audio"} and (

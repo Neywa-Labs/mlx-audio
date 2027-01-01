@@ -6,6 +6,7 @@ import { useState, useRef, useEffect } from "react"
 import { LayoutWrapper } from "@/components/layout-wrapper"
 import { FileText, Upload, MoreVertical, X, ChevronDown, Mic } from "lucide-react"
 import Link from "next/link"
+import { readTranscription } from "./api"
 
 interface TranscriptionFile {
   id: string
@@ -29,9 +30,6 @@ export default function SpeechToTextPage() {
   const [isDragging, setIsDragging] = useState(false)
   const [maxTokens, setMaxTokens] = useState(1024)
 
-  // New state for stored transcriptions
-  const [storedTranscriptions, setStoredTranscriptions] = useState<{ id: string; data: any }[]>([])
-
   // Function to load transcriptions from localStorage
   const loadStoredTranscriptions = () => {
     const keys = Object.keys(localStorage).filter((key) => key.startsWith("mlx-audio-transcription-"))
@@ -41,14 +39,12 @@ export default function SpeechToTextPage() {
         const data = dataStr ? JSON.parse(dataStr) : {}
         return {
           id: key.replace("mlx-audio-transcription-", ""),
-          data,
           name: data.fileName || "Unknown file",
           status: "completed" as const
         }
-      } catch (error) {
+      } catch {
         return {
           id: key.replace("mlx-audio-transcription-", ""),
-          data: {},
           name: "Unknown file",
           status: "completed" as const
         }
@@ -56,15 +52,7 @@ export default function SpeechToTextPage() {
     })
 
     // Keep the default file and add stored transcriptions
-    setFiles(prev => [
-      prev[0],
-      ...transcriptions.map(t => ({
-        id: t.id,
-        name: t.name,
-        status: t.status
-      }))
-    ])
-    setStoredTranscriptions(transcriptions)
+    setFiles(prev => [prev[0], ...transcriptions])
   }
 
   useEffect(() => {
@@ -80,7 +68,7 @@ export default function SpeechToTextPage() {
     formData.append("temperature", "0")
     formData.append("max_tokens", maxTokens.toString())
 
-    let fileName = file.name
+    const fileName = file.name
 
     // Store audio as data URL for playback on the detail page
     const audioDataUrl = await new Promise<string>((resolve) => {
@@ -98,50 +86,15 @@ export default function SpeechToTextPage() {
         body: formData,
       })
 
-      // Server returns NDJSON (newline-delimited JSON) stream
-      const reader = res.body?.getReader()
-      const decoder = new TextDecoder()
-      let accumulatedText = ""
-      const segments: Array<{ text: string; start?: number; end?: number }> = []
-
-      if (reader) {
-        let buffer = ""
-        while (true) {
-          const { done, value } = await reader.read()
-          if (done) break
-          buffer += decoder.decode(value, { stream: true })
-          const lines = buffer.split("\n")
-          buffer = lines.pop() || ""
-          for (const line of lines) {
-            if (!line.trim()) continue
-            try {
-              const chunk = JSON.parse(line)
-              if (chunk.accumulated) {
-                accumulatedText = chunk.accumulated
-              } else if (chunk.text) {
-                accumulatedText += chunk.text
-              }
-              if (chunk.start != null || chunk.end != null) {
-                segments.push({ text: chunk.text, start: chunk.start, end: chunk.end })
-              }
-            } catch { /* skip malformed lines */ }
-          }
-        }
-      }
-
-      const data: Record<string, unknown> = {
-        fileName,
-        text: accumulatedText,
-        audioDataUrl,
-        ...(segments.length > 0 ? { segments } : {}),
-      }
+      const transcript = await readTranscription(res)
+      const data = { fileName, audioDataUrl, ...transcript }
       localStorage.setItem(`mlx-audio-transcription-${id}`, JSON.stringify(data))
       setFiles((prev) =>
         prev.map((f) =>
-          f.id === id ? { ...f, status: "completed", result: accumulatedText } : f
+          f.id === id ? { ...f, status: "completed", result: transcript.text } : f
         )
       )
-    } catch (err) {
+    } catch {
       setFiles((prev) =>
         prev.map((f) => (f.id === id ? { ...f, status: "failed" } : f))
       )

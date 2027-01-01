@@ -7,7 +7,14 @@ from unittest.mock import MagicMock, create_autospec, patch
 import mlx.core as mx
 import numpy as np
 
-from mlx_audio.tts.generate import generate_audio, main, parse_args
+from mlx_audio.tts.generate import (
+    _SENTENCE_END,
+    generate_audio,
+    iter_sentences,
+    main,
+    parse_args,
+)
+from mlx_audio.tts.tests.test_audio_player import _FakeOutputStream
 
 
 class TestGenerateArgs(unittest.TestCase):
@@ -155,6 +162,7 @@ class TestGenerateAudio(unittest.TestCase):
     def _result(audio, sample_rate=24000, segment_idx=0):
         return SimpleNamespace(
             audio=mx.array(audio),
+            samples=len(audio),
             sample_rate=sample_rate,
             segment_idx=segment_idx,
             audio_duration="00:00:00.100",
@@ -165,6 +173,54 @@ class TestGenerateAudio(unittest.TestCase):
             processing_time_seconds=0.1,
             peak_memory_usage=0.1,
         )
+
+    @patch("mlx_audio.tts.generate.audio_write")
+    def test_verbose_reports_processing_time_per_second_of_audio(self, audio_write):
+        model = MagicMock(sample_rate=24000)
+        for rate, elapsed, reported, expected in (
+            (8000, 0.5, 4.0, "0.25"),
+            (16000, 0.5, 0.25, "0.25"),
+            (24000, 4.0, 0.5, "2.00"),
+        ):
+            with self.subTest(rate=rate, elapsed=elapsed):
+                result = self._result(np.zeros(2 * rate), sample_rate=rate)
+                result.prompt = {"tokens": 5, "tokens-per-sec": 5 / elapsed}
+                result.processing_time_seconds = elapsed
+                result.real_time_factor = reported
+                model.generate.return_value = [result]
+                with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+                    self.assertTrue(generate_audio(text="hello", model=model))
+                factor = (
+                    stdout.getvalue().split("Real-time factor:")[-1].splitlines()[0]
+                )
+                self.assertEqual(factor.strip(), expected)
+                self.assertEqual(result.real_time_factor, reported)
+        self.assertEqual(audio_write.call_count, 3)
+
+    @patch("mlx_audio.tts.generate.AudioPlayer")
+    @patch("mlx_audio.tts.generate.write_joined_audio")
+    def test_verbose_stream_saves_chunks_with_partial_stats(self, write, player):
+        model = MagicMock(sample_rate=24000)
+        first = self._result(np.zeros(2400))
+        first.prompt = {"text": "hello", "ref_text": None}  # ArkTTS
+        first.audio_samples = {"samples-per-sec": 24000.0}
+        second = self._result(np.zeros(4800))
+        second.prompt = {"tokens": 4}  # Confucius4
+        second.audio_samples = {"samples": 4800}
+        second.processing_time_seconds = 0.0
+        model.generate.return_value = [first, second, self._result([])]
+
+        with patch("sys.stdout", new_callable=io.StringIO) as stdout:
+            self.assertTrue(
+                generate_audio(
+                    text="hello", model=model, stream=True, save=True, join_audio=True
+                )
+            )
+        write.assert_called_once()
+        self.assertEqual(len(write.call_args.args[1]), 2)
+        self.assertEqual(player.return_value.queue_audio.call_count, 2)
+        self.assertEqual(stdout.getvalue().count("Real-time factor:"), 2)
+        self.assertRegex(stdout.getvalue(), r"Prompt:\s+4 tokens")
 
     @patch("builtins.print")
     @patch("mlx_audio.tts.generate.audio_write")
@@ -583,6 +639,235 @@ class TestGenerateAudio(unittest.TestCase):
         generate_audio(text="hello", model=model, voice="af_heart", verbose=False)
 
         self.assertEqual(model.generate.call_args.kwargs["voice"], "af_heart")
+
+    def test_iter_sentences_waits_for_sentence_ends_across_chunks(self):
+        cases = [
+            (
+                ["Hello wor", "ld. How", " are you?", " Fine"],
+                ["Hello world.", "How are you?", "Fine"],
+            ),
+            (["It costs 3.", "5 dollars. Ok."], ["It costs 3.5 dollars.", "Ok."]),
+            (["Done.", " Next one."], ["Done.", "Next one."]),
+            (["Wait.", ".", "!", "”", ")", "", " Next"], ["Wait..!”)", "Next"]),
+            (["Really?", "no", " space. ", "Yep"], ["Really?no space.", "Yep"]),
+            (["「本当！？」次。"], ["「本当！？」", "次。"]),
+            (["「本当！", "？」次。"], ["「本当！？」", "次。"]),
+            (["他说：“你好！", "”再见。"], ["他说：“你好！”", "再见。"]),
+            (["（「真的？", "", "！", "」", "）"], ["（「真的？！」）"]),
+            (['He said "hi." Then', " left."], ['He said "hi."', "Then left."]),
+            (["- one\n- tw", "o\n\nEnd"], ["- one", "- two", "End"]),
+            (["", "  ", "Hi!"], ["Hi!"]),
+            (["Hmm. ... Ok."], ["Hmm.", "Ok."]),
+            (
+                ["He said “hi.” Then", " left."],
+                ["He said “hi.”", "Then left."],
+            ),
+            (
+                ["你好。今天", "很好！是"],
+                ["你好。", "今天很好！", "是"],
+            ),
+            ([], []),
+            (["no final punctuation"], ["no final punctuation"]),
+        ]
+        for chunks, expected in cases:
+            with self.subTest(chunks=chunks):
+                self.assertEqual(list(iter_sentences(chunks)), expected)
+
+    def test_iter_sentences_yields_cjk_before_reading_the_rest(self):
+        def chunks():
+            yield "“真的？"
+            yield "！”下"
+            self.fail("Read past the first character of the next sentence")
+
+        self.assertEqual(next(iter_sentences(chunks())), "“真的？！”")
+
+    def test_iter_sentences_scans_only_new_text(self):
+        chunks = ["word "] * 256 + ["3.", "5! ", "Done"]
+        with patch(
+            "mlx_audio.tts.generate._SENTENCE_END", wraps=_SENTENCE_END
+        ) as pattern:
+            self.assertEqual(
+                list(iter_sentences(chunks)), ["word " * 256 + "3.5!", "Done"]
+            )
+        scanned = sum(len(call.args[0]) for call in pattern.finditer.call_args_list)
+        self.assertEqual(scanned, sum(map(len, chunks)))
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    def test_text_stream_generates_each_sentence_in_order(
+        self, mock_audio_write, _mock_print
+    ):
+        model = MagicMock(sample_rate=24000)
+        model.generate.side_effect = lambda **kwargs: iter(
+            [self._result([0.1]), self._result([0.2], segment_idx=1)]
+            if kwargs["text"].startswith("Second")
+            else [self._result([0.1])]
+        )
+
+        ok = generate_audio(
+            text=iter(["First one. Sec", "ond one. Third"]),
+            model=model,
+            voice="af_heart",
+            verbose=False,
+        )
+
+        self.assertTrue(ok)
+        calls = model.generate.call_args_list
+        self.assertEqual(
+            [call.kwargs["text"] for call in calls],
+            ["First one.", "Second one.", "Third"],
+        )
+        self.assertTrue(all(call.kwargs["voice"] == "af_heart" for call in calls))
+        self.assertEqual(
+            [call.args[0] for call in mock_audio_write.call_args_list],
+            ["audio_000.wav", "audio_001.wav", "audio_002.wav", "audio_003.wav"],
+        )
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    @patch("mlx_audio.tts.generate.AudioPlayer")
+    def test_text_stream_with_stream_save_writes_one_file_per_sentence(
+        self, mock_audio_player, mock_audio_write, _mock_print
+    ):
+        player = MagicMock()
+        mock_audio_player.return_value = player
+        model = MagicMock(sample_rate=24000)
+        model.generate.side_effect = lambda **kwargs: iter(
+            [self._result([0.1, 0.2]), self._result([0.3])]
+        )
+
+        generate_audio(
+            text=iter(["One. ", "Two."]),
+            model=model,
+            stream=True,
+            save=True,
+            verbose=False,
+        )
+
+        self.assertEqual(player.queue_audio.call_count, 4)
+        self.assertEqual(
+            [call.args[0] for call in mock_audio_write.call_args_list],
+            ["audio_000.wav", "audio_001.wav"],
+        )
+        np.testing.assert_allclose(
+            np.array(mock_audio_write.call_args_list[1].args[1]),
+            np.array([0.1, 0.2, 0.3]),
+        )
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    def test_text_stream_join_audio_writes_one_file(
+        self, mock_audio_write, _mock_print
+    ):
+        model = MagicMock(sample_rate=24000)
+        model.generate.side_effect = lambda **kwargs: iter([self._result([0.5])])
+
+        generate_audio(
+            text=iter(["One. Two."]), model=model, join_audio=True, verbose=False
+        )
+
+        mock_audio_write.assert_called_once()
+        args, _ = mock_audio_write.call_args
+        self.assertEqual(args[0], "audio.wav")
+        np.testing.assert_allclose(np.array(args[1]), np.array([0.5, 0.5]))
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    @patch("mlx_audio.tts.generate.AudioPlayer")
+    def test_text_stream_with_stream_save_join_writes_one_file(
+        self, mock_audio_player, mock_audio_write, _mock_print
+    ):
+        mock_audio_player.return_value = MagicMock()
+        model = MagicMock(sample_rate=24000)
+        model.generate.side_effect = lambda **kwargs: iter(
+            [self._result([0.1]), self._result([0.2])]
+        )
+
+        generate_audio(
+            text=iter(["One. ", "Two."]),
+            model=model,
+            stream=True,
+            save=True,
+            join_audio=True,
+            verbose=False,
+        )
+
+        mock_audio_write.assert_called_once()
+        args, _ = mock_audio_write.call_args
+        self.assertEqual(args[0], "audio.wav")
+        np.testing.assert_allclose(np.array(args[1]), np.array([0.1, 0.2, 0.1, 0.2]))
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    @patch("mlx_audio.tts.audio_player.sd.OutputStream")
+    def test_text_stream_plays_first_sentence_before_stream_ends(
+        self, output_stream, _mock_audio_write, _mock_print
+    ):
+        played = []
+        played_before_next_token = []
+        output_stream.side_effect = lambda **kw: _FakeOutputStream(played=played, **kw)
+        model = MagicMock(sample_rate=24000)
+        model.generate.side_effect = lambda **kwargs: iter([self._result([0.25])])
+
+        def llm_tokens():
+            yield "Hello! "
+            played_before_next_token.extend(played)
+            yield "More text."
+
+        self.assertTrue(
+            generate_audio(text=llm_tokens(), model=model, play=True, verbose=False)
+        )
+        self.assertEqual(len(played_before_next_token), 1)
+        self.assertEqual(played_before_next_token[0][0], 0.25)
+        self.assertEqual(len(played), 2)
+
+    @patch("mlx_audio.tts.audio_player.sd.OutputStream")
+    def test_text_stream_disconnect_aborts_and_closes_playback(self, output_stream):
+        model = MagicMock(sample_rate=24000)
+        model.generate.return_value = [self._result(np.ones(48000))]
+
+        def disconnected():
+            yield "Hello! "
+            raise ConnectionError("stream disconnected")
+
+        with patch("sys.stderr", new_callable=io.StringIO) as stderr:
+            self.assertFalse(
+                generate_audio(
+                    text=disconnected(), model=model, stream=True, verbose=False
+                )
+            )
+        self.assertIn("stream disconnected", stderr.getvalue())
+        device = output_stream.return_value
+        device.start.assert_called_once()
+        device.abort.assert_called_once()
+        device.close.assert_called_once()
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    def test_empty_text_stream_generates_nothing(self, mock_audio_write, _mock_print):
+        model = MagicMock(sample_rate=24000)
+
+        self.assertFalse(
+            generate_audio(text=iter(["", "  ", "..."]), model=model, verbose=False)
+        )
+        model.generate.assert_not_called()
+        mock_audio_write.assert_not_called()
+
+    @patch("builtins.print")
+    @patch("mlx_audio.tts.generate.audio_write")
+    def test_str_and_list_text_are_passed_through_unchanged(
+        self, _mock_audio_write, _mock_print
+    ):
+        model = MagicMock(sample_rate=24000)
+        model.generate.side_effect = lambda **kwargs: iter([self._result([0.1])])
+
+        generate_audio(text="One. Two.", model=model, verbose=False)
+        generate_audio(text=["one", "two"], model=model, verbose=False)
+
+        self.assertEqual(
+            [call.kwargs["text"] for call in model.generate.call_args_list],
+            ["One. Two.", ["one", "two"]],
+        )
 
 
 class TestMain(unittest.TestCase):
