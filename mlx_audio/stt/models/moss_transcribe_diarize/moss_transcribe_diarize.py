@@ -1,6 +1,7 @@
 import json
 import re
 import time
+import warnings
 from dataclasses import dataclass
 from pathlib import Path
 from typing import Any, Callable, Dict, Generator, List, Optional, Tuple, Union
@@ -19,15 +20,21 @@ AUDIO_PAD_TOKEN = "<|audio_pad|>"
 AUDIO_START_TOKEN = "<|audio_start|>"
 AUDIO_END_TOKEN = "<|audio_end|>"
 WHISPER_ENCODER_STRIDE = 2
+TRANSCRIPT_MARKER_RE = re.compile(r"\[{1,2}(?:\d+(?:\.\d+)?|S\d+)\]?")
+MAX_SPEAKER_CLIP_SECONDS = 15.0
+SPEAKER_CLIPS = 3
+MIN_WINDOW_SECONDS = 30.0
 DEFAULT_PROMPT = (
     "Transcribe the audio into text. Start each segment with the start "
     "timestamp and speaker label ([S01], [S02], [S03], ...), write the "
     "corresponding spoken content, and end each segment with the ending "
     "timestamp to clearly mark the segment range."
 )
+# The model sometimes writes "[[S01]" for "[S01]", or one timestamp between two
+# segments, so the end is only looked at and can also start the next segment.
 TRANSCRIPT_SEGMENT_RE = re.compile(
-    r"\[(?P<start>\d+(?:\.\d+)?)\]\[(?P<speaker>S\d+)\]"
-    r"(?P<text>.*?)\[(?P<end>\d+(?:\.\d+)?)\]",
+    r"\[(?P<start>\d+(?:\.\d+)?)\]\[{1,2}(?P<speaker>S\d+)\]"
+    r"(?P<text>.*?)(?=\[(?P<end>\d+(?:\.\d+)?)\])",
     re.DOTALL,
 )
 
@@ -539,12 +546,18 @@ class Model(nn.Module):
         self,
         audio: Union[str, mx.array, np.ndarray, List[Union[str, mx.array, np.ndarray]]],
         prompt: Optional[str],
+        prefix: str = "",
     ) -> Tuple[mx.array, mx.array, int, float]:
         input_features, audio_lengths, chunk_mapping, feature_lengths, duration = (
             self._preprocess_audio(audio)
         )
         audio_token_count = int(sum(feature_lengths))
         input_ids = self._build_prompt(audio_token_count, prompt)
+        if prefix:
+            prefix_ids = self._tokenizer.encode(prefix, add_special_tokens=False)
+            input_ids = mx.concatenate(
+                [input_ids, mx.array([prefix_ids], dtype=input_ids.dtype)], axis=1
+            )
         inputs_embeds = self._build_inputs_embeds(
             input_ids=input_ids,
             input_features=input_features,
@@ -658,6 +671,224 @@ class Model(nn.Module):
             generation_tokens=gen_tokens,
         )
 
+    @staticmethod
+    def _place_segments(
+        text: str,
+        offset: float,
+        window_start: float,
+        window_end: float,
+        clip_texts: List[str],
+    ) -> List[dict]:
+        """Parse a window transcript into segments on the full timeline.
+
+        Text that has no usable timestamps is kept without a speaker, unless the
+        window is incomplete there and is going to be decoded again.
+        """
+
+        def unmarked(part: str) -> str:
+            part = TRANSCRIPT_MARKER_RE.sub(" ", part).strip()
+            return part if re.search(r"\w", part) else ""
+
+        if text.strip() and not TRANSCRIPT_MARKER_RE.search(text):
+            return [{"start": window_start, "end": window_end, "text": text.strip()}]
+
+        segments, late, cursor = [], [], 0
+        last_end = window_start - offset
+        for match in TRANSCRIPT_SEGMENT_RE.finditer(text):
+            speaker, content = match.group("speaker"), match.group("text").strip()
+            start = float(match.group("start"))
+            end = max(float(match.group("end")), start)
+            gap = unmarked(text[cursor : match.start()])
+            cursor = match.end()
+            if start + offset >= window_end:
+                late += [gap, f"[{speaker}] {content}" if content else ""]
+                continue
+            if gap:
+                gap_end = max(start, last_end)
+                segments.append({"start": last_end, "end": gap_end, "text": gap})
+            if content:
+                last_end = max(last_end, end)
+                segments.append(
+                    {
+                        "start": start,
+                        "end": end,
+                        "text": f"[{speaker}] {content}",
+                        "speaker_id": speaker,
+                    }
+                )
+        late = " ".join(filter(None, [*late, unmarked(text[cursor:])]))
+        if late and window_end - (last_end + offset) < 1:
+            segments.append(
+                {"start": last_end, "end": window_end - offset, "text": late}
+            )
+
+        placed = []
+        for segment in segments:
+            start, end = segment["start"] + offset, segment["end"] + offset
+            if start < window_start and (
+                end <= window_start
+                or ((start + end) / 2 < window_start and segment["text"] in clip_texts)
+            ):
+                continue  # The model repeated a speaker clip.
+            start = min(max(start, window_start), window_end)
+            end = min(max(end, start), window_end)
+            placed.append({**segment, "start": start, "end": end})
+        return sorted(placed, key=lambda segment: segment["start"])
+
+    @staticmethod
+    def _is_covered(segment: dict, others: List[dict]) -> bool:
+        """Whether ``others`` span at least half of ``segment``.
+
+        Text without a speaker has no timestamps of its own, so it is no proof that
+        a timed segment was transcribed again.
+        """
+        if "speaker_id" in segment:
+            others = [other for other in others if "speaker_id" in other]
+        start, end = segment["start"], segment["end"]
+        covered, position = 0.0, start
+        for other in others:  # sorted by start
+            if start == end and other["start"] <= start <= other["end"]:
+                return True
+            left, right = max(other["start"], position), min(other["end"], end)
+            if right > left:
+                covered += right - left
+                position = right
+        return end > start and covered >= (end - start) / 2
+
+    def _generate_windowed(
+        self,
+        audio: Union[str, mx.array, np.ndarray],
+        window_duration: float,
+        decode: Callable[[np.ndarray, str], STTOutput],
+    ) -> STTOutput:
+        """Transcribe long audio window by window, carrying speaker labels over.
+
+        Each window starts with up to three short clips per known speaker, taking
+        turns in label order, and the transcript of those clips is prefilled, so the
+        model continues with the same labels. The next window starts where the
+        transcript ended, so audio after an early stop is decoded again. A window
+        without progress is retried with one clip per speaker, then at half the
+        length, down to ``MIN_WINDOW_SECONDS``, and then skipped with a warning.
+        """
+        start_time = time.time()
+        sr = self.sample_rate
+        wav = self._audio_to_numpy(audio)
+        total = len(wav)
+        min_size = int(MIN_WINDOW_SECONDS * sr)
+        full_size = size = int(window_duration * sr)
+        clip_count = SPEAKER_CLIPS
+        segments: List[dict] = []
+        clips: Dict[str, List[dict]] = {}
+        held: List[dict] = []
+        skipped: List[List[float]] = []
+        outputs = []
+        position = 0
+
+        while position < total:
+            stop = position + size
+            if total - stop < sr:
+                stop = total  # Do not leave a tail of less than a second.
+            window_start, window_end = position / sr, stop / sr
+            pieces, prefix, clip_time = [], "", 0.0
+            turns = [
+                clips[speaker][turn]
+                for turn in range(clip_count)
+                for speaker in sorted(clips)
+                if turn < len(clips[speaker])
+            ]
+            for clip in turns:
+                piece = wav[int(clip["start"] * sr) : int(clip["end"] * sr)]
+                clip_end = clip_time + len(piece) / sr
+                prefix += f"[{clip_time:.2f}]{clip['text']}[{clip_end:.2f}]"
+                pieces.append(piece)
+                clip_time = clip_end
+            pieces.append(wav[position:stop])
+
+            output = decode(np.concatenate(pieces), prefix)
+            outputs.append(output)
+            found = self._place_segments(
+                output.text,
+                window_start - clip_time,
+                window_start,
+                window_end,
+                [clip["text"] for clip in turns],
+            )
+            reached = max((s["end"] for s in found), default=window_start)
+            # Keep the first version of each segment the second try did not cover.
+            found += [s for s in held if not self._is_covered(s, found)]
+            found.sort(key=lambda segment: segment["start"])
+            held = []
+            progress = min(round(reached * sr), stop) - position
+            if progress < sr and len(turns) > len(clips):
+                # The model can end at once after many clips: try one per speaker.
+                clip_count = 1
+                held = found
+                continue
+
+            if stop < total:
+                # The boundary may have cut these segments. Decode them again if
+                # that still moves the next window on by at least half a window.
+                cut = [s for s in found if window_end - s["end"] < 1]
+                kept = [s for s in found if window_end - s["end"] >= 1]
+                resume = max((s["end"] for s in kept), default=window_start)
+                if (
+                    cut
+                    and resume - window_start >= size / sr / 2
+                    and cut[0]["start"] >= resume
+                ):
+                    found, held = kept, cut
+
+            resume = max((s["end"] for s in found), default=window_start)
+            progress = min(round(resume * sr), stop) - position
+            if progress < sr and stop - position >= min_size + sr:
+                size = max((stop - position) // 2, min_size)
+                held = found
+                continue
+
+            segments.extend(found)
+            for segment in found:
+                speaker = segment.get("speaker_id")
+                length = segment["end"] - segment["start"]
+                if speaker is None or not 0 < length <= MAX_SPEAKER_CLIP_SECONDS:
+                    continue
+                longest = sorted(
+                    clips.get(speaker, []) + [segment],
+                    key=lambda clip: clip["start"] - clip["end"],
+                )[:SPEAKER_CLIPS]
+                clips[speaker] = sorted(longest, key=lambda clip: clip["start"])
+
+            position += progress
+            if progress >= sr:
+                size, clip_count = full_size, SPEAKER_CLIPS
+            elif position < stop:
+                if skipped and skipped[-1][1] == position / sr:
+                    skipped[-1][1] = window_end
+                else:
+                    skipped.append([position / sr, window_end])
+                position = stop
+            if total - position < sr:
+                break  # Less than a second is left after the last segment.
+
+        if skipped:
+            ranges = ", ".join(f"{start:.1f}-{end:.1f}" for start, end in skipped)
+            warnings.warn(f"No transcript for these seconds of audio: {ranges}")
+        segments.sort(key=lambda segment: segment["start"])
+        prompt_tokens = sum(output.prompt_tokens for output in outputs)
+        generation_tokens = sum(output.generation_tokens for output in outputs)
+        elapsed = time.time() - start_time
+        return STTOutput(
+            text="".join(
+                f"[{segment['start']:.2f}]{segment['text']}[{segment['end']:.2f}]"
+                for segment in segments
+            ),
+            segments=segments,
+            prompt_tokens=prompt_tokens,
+            generation_tokens=generation_tokens,
+            total_tokens=prompt_tokens + generation_tokens,
+            total_time=elapsed,
+            generation_tps=generation_tokens / elapsed if elapsed > 0 else 0.0,
+        )
+
     def generate(
         self,
         audio: Union[str, mx.array, np.ndarray, List[Union[str, mx.array, np.ndarray]]],
@@ -674,8 +905,19 @@ class Model(nn.Module):
         verbose: bool = False,
         stream: bool = False,
         hotwords: Optional[List[str]] = None,
+        window_duration: Optional[float] = None,
         **kwargs,
     ) -> Union[STTOutput, Generator[StreamingResult, None, None]]:
+        """Transcribe audio with timestamps and speaker labels.
+
+        Args:
+            window_duration: Decode the audio in windows of this many seconds and try
+                to keep speaker labels the same across them. The released checkpoint
+                tends to end its transcript near 16K generated tokens (30-40 minutes
+                of dense speech) whatever ``max_tokens`` is, so set this (for example
+                ``600``) for longer recordings. ``max_tokens`` then applies to each
+                window. Defaults to one pass over the whole audio.
+        """
         from mlx_audio.lm.sample_utils import make_logits_processors, make_sampler
         from mlx_audio.stt.utils import merge_hotwords
 
@@ -688,6 +930,27 @@ class Model(nn.Module):
             repetition_context_size=repetition_context_size,
         )
 
+        if window_duration is not None:
+            if stream:
+                raise ValueError("window_duration is not supported with stream=True.")
+            if isinstance(audio, list):
+                raise ValueError("window_duration needs a single audio input.")
+            if window_duration < 30:
+                raise ValueError("window_duration must be at least 30 seconds.")
+            return self._generate_windowed(
+                audio,
+                window_duration,
+                lambda window, prefix: self._generate_once(
+                    window,
+                    max_tokens=max_tokens,
+                    sampler=sampler,
+                    logits_processors=logits_processors,
+                    prompt=prompt,
+                    prefill_step_size=prefill_step_size,
+                    prefix=prefix,
+                ),
+            )
+
         if stream:
             return self._stream_transcribe(
                 audio,
@@ -699,10 +962,30 @@ class Model(nn.Module):
                 verbose=verbose,
             )
 
+        return self._generate_once(
+            audio,
+            max_tokens=max_tokens,
+            sampler=sampler,
+            logits_processors=logits_processors,
+            prompt=prompt,
+            prefill_step_size=prefill_step_size,
+        )
+
+    def _generate_once(
+        self,
+        audio: Union[str, mx.array, np.ndarray, List[Union[str, mx.array, np.ndarray]]],
+        *,
+        max_tokens: int,
+        sampler: Optional[Callable[[mx.array], mx.array]],
+        logits_processors: Optional[List[Callable]],
+        prompt: Optional[str],
+        prefill_step_size: int,
+        prefix: str = "",
+    ) -> STTOutput:
         start_time = time.time()
         prefill_start = time.time()
         prompt_ids, inputs_embeds, prompt_tokens, duration = (
-            self._prepare_generation_inputs(audio, prompt)
+            self._prepare_generation_inputs(audio, prompt, prefix)
         )
         prefill_time = time.time() - prefill_start
         eos_token_ids = self._eos_token_ids()

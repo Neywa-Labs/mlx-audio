@@ -1,4 +1,5 @@
 import importlib.util
+import inspect
 import json
 import tempfile
 import unittest
@@ -1570,6 +1571,333 @@ class TestMossTranscribeDiarizeModel(unittest.TestCase):
                 ]
             ),
         )
+
+    def test_parse_segments_accepts_marker_variants(self):
+        from mlx_audio.stt.models.moss_transcribe_diarize.moss_transcribe_diarize import (
+            Model,
+        )
+
+        expected = [(0, 1, "[S01] a"), (1, 2, "[S02] b"), (2, 3, "[S03] c")]
+        for text in (
+            "[0][S01]a[1][1][S02]b[2][2][S03]c[3]",
+            "[0][S01]a[1][1][[S02]b[2][2][S03]c[3]",
+            "[0][[S01]a[1][S02]b[2][2][S03]c[3]",
+            "[0][S01]a[1][S02]b[2][[S03]c[3]",
+        ):
+            with self.subTest(text=text):
+                segments = Model._parse_segments(text, 3)
+                self.assertEqual(
+                    [(s["start"], s["end"], s["text"]) for s in segments], expected
+                )
+                result, _ = self._run_windowed(3, [text])
+                self.assertEqual(self._spans(result), expected)
+
+    def _run_windowed(self, duration, replies, sample_rate=100):
+        """Run _generate_windowed with scripted replies on a ramp waveform."""
+        from mlx_audio.stt.models.base import STTOutput
+        from mlx_audio.stt.models.moss_transcribe_diarize.moss_transcribe_diarize import (
+            Model,
+        )
+
+        model = Model.__new__(Model)
+        model.config = SimpleNamespace(sample_rate=sample_rate)
+        calls = []
+
+        def decode(window, prefix):
+            # Every sample holds its own position, so each jump starts a new piece.
+            edges = [0, *(np.flatnonzero(np.diff(window) != 1) + 1), len(window)]
+            pieces = [
+                (int(window[a]) / sample_rate, (int(window[b - 1]) + 1) / sample_rate)
+                for a, b in zip(edges, edges[1:])
+            ]
+            calls.append((pieces, prefix))
+            text = replies[len(calls) - 1] if len(calls) <= len(replies) else ""
+            return STTOutput(
+                text=text,
+                segments=Model._parse_segments(text, len(window) / sample_rate),
+                prompt_tokens=10,
+                generation_tokens=5,
+            )
+
+        wav = np.arange(round(duration * sample_rate), dtype=np.float64)
+        return model._generate_windowed(wav, 60.0, decode), calls
+
+    @staticmethod
+    def _spans(result):
+        return [(s["start"], s["end"], s["text"]) for s in result.segments]
+
+    def test_windowed_generation_keeps_labels_and_offsets(self):
+        result, calls = self._run_windowed(
+            100,
+            [
+                "[0.00][S01]a[10.00][10.00][S02]b[14.00][14.00][S01]c[50.00]"
+                "[50.00][S02]cut[59.80]",
+                "[14.00][S02]cut whole[26.00][26.00][S03]d[64.00]",
+            ],
+        )
+
+        # Speaker clips come first, in label order, with their transcript prefilled.
+        self.assertEqual(calls[0], ([(0.0, 60.0)], ""))
+        self.assertEqual(calls[1][1], "[0.00][S01] a[10.00][10.00][S02] b[14.00]")
+        self.assertEqual(calls[1][0], [(0.0, 14.0), (50.0, 100.0)])
+        self.assertEqual(
+            self._spans(result),
+            [
+                (0.0, 10.0, "[S01] a"),
+                (10.0, 14.0, "[S02] b"),
+                (14.0, 50.0, "[S01] c"),
+                (50.0, 62.0, "[S02] cut whole"),
+                (62.0, 100.0, "[S03] d"),
+            ],
+        )
+        self.assertEqual(result.total_tokens, 30)
+
+    def test_windowed_generation_alternates_longest_speaker_clips(self):
+        _, calls = self._run_windowed(
+            100,
+            [
+                "[0.00][S01]a[5.00][5.00][S02]b[9.00][9.00][S01]c[15.00]"
+                "[15.00][S01]d[16.00][16.00][S01]e[23.00][23.00][S02]f[40.00]"
+                "[40.00][S02]g[42.00][42.00][S01]cut[60.00]",
+                "[24.00][S01]h[82.00]",
+            ],
+        )
+
+        # "d" is the shortest of four S01 clips and "f" is over the length limit.
+        self.assertEqual(
+            calls[1][1],
+            "[0.00][S01] a[5.00][5.00][S02] b[9.00][9.00][S01] c[15.00]"
+            "[15.00][S02] g[17.00][17.00][S01] e[24.00]",
+        )
+        self.assertEqual(
+            calls[1][0], [(0.0, 15.0), (40.0, 42.0), (16.0, 23.0), (42.0, 100.0)]
+        )
+
+    def test_windowed_generation_resumes_after_early_stop(self):
+        result, calls = self._run_windowed(
+            60, ["[0.00][S01]a[10.00][10.00][S01", "[10.00][S01]b[60.00]"]
+        )
+
+        self.assertEqual(len(calls), 2)
+        self.assertEqual(
+            self._spans(result), [(0.0, 10.0, "[S01] a"), (10.0, 60.0, "[S01] b")]
+        )
+
+    def test_windowed_generation_never_drops_a_boundary_segment(self):
+        # Decoding "cut" again would barely move the window, so it is kept.
+        result, calls = self._run_windowed(
+            100, ["[0][S01]a[0.5][0.5][S02]cut[60]", "[0.5][S02]next[40.5]"]
+        )
+        self.assertEqual(calls[1][0][-1], (60.0, 100.0))
+        self.assertEqual(
+            self._spans(result),
+            [(0, 0.5, "[S01] a"), (0.5, 60, "[S02] cut"), (60, 100, "[S02] next")],
+        )
+
+        # The second try starts after "cut", so the first version is kept.
+        result, _ = self._run_windowed(
+            100, ["[0][S01]a[50][50][S02]cut[59.5]", "[20][S02]next[50]"]
+        )
+        self.assertEqual(
+            self._spans(result),
+            [(0, 50, "[S01] a"), (50, 59.5, "[S02] cut"), (70, 100, "[S02] next")],
+        )
+
+        # The second try has segments around "cut" but none over it.
+        result, _ = self._run_windowed(
+            100,
+            ["[0][S01]a[40][45][S02]cut[60]", "[0][S03]c[4][20][S01]d[60]"],
+        )
+        self.assertEqual(
+            self._spans(result),
+            [
+                (0, 40, "[S01] a"),
+                (40, 44, "[S03] c"),
+                (45, 60, "[S02] cut"),
+                (60, 100, "[S01] d"),
+            ],
+        )
+
+        # Text without timestamps does not replace a timed segment.
+        result, _ = self._run_windowed(
+            100, ["[0][S01]a[40][45][S02]cut[60]", "unrelated"]
+        )
+        self.assertEqual(
+            self._spans(result),
+            [(0, 40, "[S01] a"), (40, 100, "unrelated"), (45, 60, "[S02] cut")],
+        )
+
+    def test_windowed_generation_filters_only_repeated_clips(self):
+        for reply, expected in (
+            ("[0][S01]a[10.2][11][S03]d[60]", [(11, 60, "[S03] d")]),
+            (
+                "[8][S02]new[11][11][S03]d[60]",
+                [(10, 11, "[S02] new"), (11, 60, "[S03] d")],
+            ),
+        ):
+            with self.subTest(reply=reply):
+                result, _ = self._run_windowed(60, ["[0][S01]a[10]", reply])
+                self.assertEqual(self._spans(result), [(0, 10, "[S01] a"), *expected])
+
+    def test_windowed_generation_decodes_a_short_tail(self):
+        _, calls = self._run_windowed(60.5, ["[0][S01]a[60]"])
+
+        self.assertEqual([pieces for pieces, _ in calls], [[(0, 60.5)]])
+
+    def test_windowed_generation_retries_without_progress(self):
+        # An unfinished reply and a repeated speaker clip are not transcripts.
+        for reply in ("[0][S01]lost", "[0][S01]a[10]"):
+            with self.subTest(reply=reply):
+                result, calls = self._run_windowed(
+                    85, ["[0][S01]a[10]", reply, "[10][S01]b[40]", "[10][S01]c[55]"]
+                )
+                # The clip (0-10) and the shorter window (10-55) are contiguous.
+                self.assertEqual(calls[1][0], [(0, 70)])
+                self.assertEqual(calls[2][0], [(0, 40)])
+                self.assertEqual(
+                    self._spans(result),
+                    [(0, 10, "[S01] a"), (10, 40, "[S01] b"), (40, 85, "[S01] c")],
+                )
+
+        # Text from a try without progress is kept once, not once per try.
+        result, _ = self._run_windowed(60, ["[0][S01]a[0]"] * 2 + ["[0][S01]b[30]"])
+        self.assertEqual(self._spans(result), [(0, 0, "[S01] a"), (30, 60, "[S01] b")])
+
+    def test_windowed_generation_retries_with_fewer_speaker_clips(self):
+        _, calls = self._run_windowed(
+            90,
+            [
+                "[0][S01]a[5][5][S01]b[9][9][S02]c[12][12][S01]d[30]",
+                "",
+                "[8][S01]e[38][38][S01]f[46]",
+                "",
+            ],
+        )
+
+        many = "[0.00][S01] a[5.00][5.00][S02] c[8.00][8.00][S01] b[12.00]"
+        one = "[0.00][S01] a[5.00][5.00][S02] c[8.00]"
+        self.assertEqual([prefix for _, prefix in calls[:3]], ["", many, one])
+        # The same audio follows the clips, and the next window has them all again.
+        self.assertEqual(calls[1][0][-1], (30, 90))
+        self.assertEqual(calls[2][0][-1], (30, 90))
+        self.assertGreater(calls[3][1].count("[S01]"), 1)
+
+        # Exactly one second is progress, whatever the floating-point start is.
+        _, calls = self._run_windowed(
+            90,
+            ["[0][S01]a[5][5][S01]b[10][10][S01]c[31.02]", "[10][S02]d[11]"],
+        )
+        self.assertEqual(calls[2][0][-1][1], 90)
+        self.assertEqual(len(calls[2][1].split("[S01]")), 3)
+
+        # A segment held from the first window is no progress of the second try.
+        first = "[0][S01]a[5][5][S01]b[10][10][S01]c[30][55][S01]cut[60]"
+        for retry, expected in (
+            (
+                "[5][S02]d[30][30][S03]e[65]",
+                [(30, 55, "[S02] d"), (55, 90, "[S03] e")],
+            ),
+            ("", [(55, 60, "[S01] cut"), (60, 90, "[S02] f")]),
+        ):
+            with self.subTest(retry=retry):
+                result, calls = self._run_windowed(
+                    90, [first, "", retry, "[15][S02]f[45]"]
+                )
+                self.assertEqual(calls[1][0][-1][1], calls[2][0][-1][1])
+                self.assertEqual(calls[2][1], "[0.00][S01] a[5.00]")
+                self.assertEqual(self._spans(result)[3:], expected)
+
+    def test_windowed_generation_warns_about_skipped_audio(self):
+        with self.assertWarnsRegex(UserWarning, r"audio: 0\.0-60\.0$"):
+            result, calls = self._run_windowed(
+                120, ["", "", "", "[5][S01]a[30]", "[0][S02]b[30]"]
+            )
+
+        self.assertEqual(
+            [pieces for pieces, _ in calls],
+            [[(0, 60)], [(0, 30)], [(30, 60)], [(60, 90)], [(90, 120)]],
+        )
+        self.assertEqual(
+            self._spans(result), [(65, 90, "[S01] a"), (90, 120, "[S02] b")]
+        )
+
+        # Also for an unfinished reply on a short rest.
+        with self.assertWarnsRegex(UserWarning, r"audio: 30\.5-31\.2$"):
+            self._run_windowed(31.2, ["[0][S01]a[30]", "[0][S02]c[0.5]"])
+
+    def test_windowed_generation_sorts_segments(self):
+        result, _ = self._run_windowed(60, ["[20][S01]b[60][5][S02]a[10]"])
+
+        self.assertEqual(self._spans(result), [(5, 10, "[S02] a"), (20, 60, "[S01] b")])
+
+    def test_windowed_generation_does_not_advance_to_unusable_times(self):
+        # A segment after the window, and an empty segment before loose text.
+        for tail in (" x [61][S02]late[62]", "[10][S02][60] tail"):
+            with self.subTest(tail=tail):
+                result, calls = self._run_windowed(
+                    60, [f"[0][S01]a[10]{tail}", "[10][S02]b[60]"]
+                )
+                self.assertEqual(len(calls), 2)
+                self.assertEqual(
+                    self._spans(result), [(0, 10, "[S01] a"), (10, 60, "[S02] b")]
+                )
+
+    def test_windowed_generation_keeps_text_without_markers(self):
+        cases = {
+            "plain text": [(0, 50, "plain text")],
+            "12345": [(0, 50, "12345")],
+            "[0][S01]a[20] lost [30][S02]b[50]": [
+                (0, 20, "[S01] a"),
+                (20, 30, "lost"),
+                (30, 50, "[S02] b"),
+            ],
+            "[0][S01]a[49.5][49.5][S02]lost": [
+                (0, 49.5, "[S01] a"),
+                (49.5, 50, "lost"),
+            ],
+            "[0][S01]a[50][51][S02]late[52]": [
+                (0, 50, "[S01] a"),
+                (50, 50, "[S02] late"),
+            ],
+        }
+        for text, spans in cases.items():
+            with self.subTest(text=text):
+                result, calls = self._run_windowed(50, [text])
+                self.assertEqual(len(calls), 1)
+                self.assertEqual(self._spans(result), spans)
+
+    def test_windowed_generation_stops_retrying_near_the_minimum(self):
+        for duration, tries in ((30.5, 1), (60.5, 3)):
+            with self.subTest(duration=duration):
+                with self.assertWarnsRegex(UserWarning, rf"audio: 0\.0-{duration}$"):
+                    _, calls = self._run_windowed(duration, [])
+                self.assertEqual(len(calls), tries)
+
+    def test_windowed_generation_keeps_unmarked_text_after_speaker_clips(self):
+        result, _ = self._run_windowed(
+            100, ["[0][S01]a[10][10][S02]b[50]", " lost [20][S01]c[60]"]
+        )
+
+        self.assertEqual(
+            self._spans(result)[2:], [(50, 60, "lost"), (60, 100, "[S01] c")]
+        )
+
+    def test_windowed_generation_covers_the_last_sample(self):
+        _, calls = self._run_windowed(
+            64.0001875, ["[0][S01]a[59]", "[15][S01]b[19]"], sample_rate=16000
+        )
+
+        self.assertEqual(calls[-1][0][-1][1], 1024003 / 16000)
+
+    def test_window_duration_is_opt_in(self):
+        from mlx_audio.stt.models.moss_transcribe_diarize.moss_transcribe_diarize import (
+            Model,
+        )
+
+        # The CLI and the server pass chunk_duration=30 to models that declare it.
+        parameters = inspect.signature(Model.generate).parameters
+        self.assertNotIn("chunk_duration", parameters)
+        self.assertIsNone(parameters["window_duration"].default)
 
 
 class TestQwen3ASRConfig(unittest.TestCase):

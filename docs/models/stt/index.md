@@ -81,6 +81,19 @@ All STT models share the same loading interface:
     - **Word-level alignment**: Qwen3-ForcedAligner
     - **Emotion / event detection**: SenseVoice
 
+!!! tip "Long recordings with MOSS-Transcribe-Diarize"
+    On dense speech, the model can end its transcript near 16K generated tokens,
+    about 30-40 minutes, even with a higher `max_tokens`. Set `window_duration` (at
+    least 30 seconds) to decode longer recordings in windows. It tries to keep the
+    speaker labels consistent across windows, and warns about audio it had to skip:
+
+    ```python
+    result = model.generate("meeting.wav", max_tokens=16384, window_duration=600)
+    ```
+
+    From the CLI, pass `--gen-kwargs '{"window_duration": 600}'`. It does not
+    work with `stream=True`.
+
 ## Evaluate transcription accuracy
 
 The evaluation harness reports word error rate (WER) by default. Add `cer` to

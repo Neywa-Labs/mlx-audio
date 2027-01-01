@@ -116,3 +116,36 @@ def test_generate_filters_unsupported_options(tmp_path):
         language="de",
         gen_kwargs={"beam_size": 5},
     )
+
+
+@pytest.mark.parametrize("options", [(), ("--stream",)])
+def test_cli_defaults_keep_moss_single_pass(tmp_path, monkeypatch, options):
+    from mlx_audio.stt.models.moss_transcribe_diarize.moss_transcribe_diarize import (
+        Model,
+    )
+
+    calls = []
+    monkeypatch.setattr(
+        Model,
+        "_generate_once",
+        lambda self, audio, **kwargs: calls.append("once") or STTOutput(text="hello"),
+    )
+    monkeypatch.setattr(
+        Model,
+        "_stream_transcribe",
+        lambda self, audio, **kwargs: calls.append("stream") or STTOutput(text="hello"),
+    )
+    monkeypatch.setattr(
+        Model,
+        "_generate_windowed",
+        lambda self, audio, duration, decode: calls.append(duration)
+        or STTOutput(text="hello"),
+    )
+    model = Model.__new__(Model)
+
+    _run_cli(model, tmp_path, *options)
+    assert calls == ["stream" if options else "once"]
+
+    if not options:
+        _run_cli(model, tmp_path, "--gen-kwargs", '{"window_duration": 600}')
+        assert calls == ["once", 600]
