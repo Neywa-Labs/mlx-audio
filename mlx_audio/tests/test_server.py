@@ -1250,8 +1250,8 @@ def test_realtime_ws_declared_48k_reaches_model_at_16k(client, mock_model_provid
     assert len(third_audio) == 14400
 
 
-def _ws_send_and_stop(client, mock_model_provider, generate_fn, audio):
-    """Connect WS, send audio in 300 ms chunks, stop, and return all messages."""
+def _ws_send_and_stop(client, mock_model_provider, generate_fn, audio, chunk_size=4800):
+    """Connect WS, send audio in chunks, stop, and return all messages."""
     mock_stt_model = MagicMock()
     mock_stt_model.generate = _trackable(generate_fn)
     mock_stt_model.sample_rate = 16000
@@ -1261,8 +1261,8 @@ def _ws_send_and_stop(client, mock_model_provider, generate_fn, audio):
     with client.websocket_connect("/v1/audio/transcriptions/realtime") as ws:
         ws.send_json({"model": "test-model", "sample_rate": 16000})
         assert ws.receive_json()["status"] == "ready"
-        for i in range(0, len(audio), 4800):
-            ws.send_bytes(audio[i : i + 4800].tobytes())
+        for i in range(0, len(audio), chunk_size):
+            ws.send_bytes(audio[i : i + chunk_size].tobytes())
         ws.send_json({"action": "stop"})
         while True:
             try:
@@ -1270,6 +1270,23 @@ def _ws_send_and_stop(client, mock_model_provider, generate_fn, audio):
             except Exception:
                 break
     return messages, mock_stt_model.generate.call_args_list
+
+
+def test_realtime_ws_speech_split_across_vad_frames(client, mock_model_provider):
+    """Four 20 ms messages span two 30 ms VAD frames and a tail at stop."""
+    audio = make_speech_audio(0.08)
+    audio[320:640] //= 2
+    messages, calls = _ws_send_and_stop(
+        client,
+        mock_model_provider,
+        _make_streaming_generate(["ok"]),
+        audio,
+        chunk_size=320,
+    )
+
+    assert len(calls) == 1
+    np.testing.assert_array_equal(np.asarray(calls[0][0][0]), audio / 32768.0)
+    assert messages[-1]["is_partial"] is False
 
 
 def test_realtime_ws_stop_transcribes_buffered_speech(client, mock_model_provider):
