@@ -60,6 +60,8 @@ MODEL_REMAPPING = {
     "moss_tts_delay": "moss_tts",
     "moss_tts_local": "moss_tts",
     "higgs_multimodal_qwen3": "higgs_audio_v3",
+    "tiny_voca": "tiny_voca",
+    "voca": "tiny_voca",
 }
 MAX_FILE_SIZE_GB = 5
 MODEL_CONVERSION_DTYPES = ["float16", "bfloat16", "float32"]
