@@ -382,6 +382,8 @@ def expand_currency(text: str) -> str:
 
         if "." in raw:
             int_part, dec_part = raw.split(".", 1)
+            if any(d != "0" for d in dec_part[2:]):
+                return f"{float_to_words(raw)} {unit}{'s' if unit else ''}".strip()
             dec_val = int(dec_part[:2].ljust(2, "0"))
             int_val = int(int_part)
             int_words = number_to_words(int_val)
@@ -946,7 +948,7 @@ class TextPreprocessor:
             remove_punctuation=True,
         )
         clean = pp("GPT-3 costs $0.002 per token — 50% cheaper than before!")
-        # → "gpt three costs zero dollars and zero point two cents per token fifty percent cheaper than before"
+        # → "gpt three costs zero point zero zero two dollars per token fifty percent cheaper than before"
     """
 
     def __init__(
