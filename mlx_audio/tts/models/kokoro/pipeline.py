@@ -19,44 +19,39 @@ if TYPE_CHECKING:
     from misaki import en
 
 MISAKI_INSTALL_MESSAGE = (
-    "Kokoro requires the optional 'misaki' package for text processing. "
-    "Install it with: pip install misaki"
+    "Kokoro requires the optional 'misaki' package and its dependencies for text "
+    "processing. Install them with: pip install {packages}"
 )
 
 
 @lru_cache(maxsize=None)
-def _import_misaki_submodule(
-    module_name: str, extra_install: Optional[str] = None
-) -> Any:
+def _import_misaki_submodule(module_name: str, packages: str) -> Any:
     try:
         return importlib.import_module(module_name)
     except ImportError as exc:
-        message = MISAKI_INSTALL_MESSAGE
-        if extra_install is not None:
-            message = f"{message}. {extra_install}"
+        message = MISAKI_INSTALL_MESSAGE.format(packages=packages)
         raise ImportError(message) from exc
 
 
 def _get_misaki_en() -> Any:
-    return _import_misaki_submodule("misaki.en")
+    # misaki[en] also installs torch, which the default English pipeline doesn't use.
+    return _import_misaki_submodule(
+        "misaki.en", "misaki num2words spacy phonemizer-fork espeakng-loader"
+    )
 
 
 def _get_misaki_espeak() -> Any:
-    return _import_misaki_submodule("misaki.espeak")
+    return _import_misaki_submodule(
+        "misaki.espeak", "misaki phonemizer-fork espeakng-loader"
+    )
 
 
 def _get_misaki_ja() -> Any:
-    return _import_misaki_submodule(
-        "misaki.ja",
-        "For Japanese, you may also need: pip install misaki[ja]",
-    )
+    return _import_misaki_submodule("misaki.ja", '"misaki[ja]"')
 
 
 def _get_misaki_zh() -> Any:
-    return _import_misaki_submodule(
-        "misaki.zh",
-        "For Mandarin Chinese, you may also need: pip install misaki[zh]",
-    )
+    return _import_misaki_submodule("misaki.zh", '"misaki[zh]"')
 
 
 ALIASES = {
@@ -75,18 +70,18 @@ ALIASES = {
 }
 
 LANG_CODES = dict(
-    # pip install misaki
+    # pip install misaki num2words spacy phonemizer-fork espeakng-loader
     a="American English",
     b="British English",
-    # espeak-ng
+    # pip install misaki phonemizer-fork espeakng-loader
     e="es",
     f="fr-fr",
     h="hi",
     i="it",
     p="pt-br",
-    # pip install misaki[ja]
+    # pip install "misaki[ja]"
     j="Japanese",
-    # pip install misaki[zh]
+    # pip install "misaki[zh]"
     z="Mandarin Chinese",
 )
 
