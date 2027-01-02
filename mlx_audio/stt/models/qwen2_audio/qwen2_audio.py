@@ -13,6 +13,7 @@ from mlx_audio.lm.models.cache import KVCache
 from mlx_audio.lm.models.qwen2 import Model as Qwen2LM
 from mlx_audio.lm.models.qwen2 import ModelArgs as Qwen2ModelArgs
 from mlx_audio.stt.models.base import STTOutput
+from mlx_audio.stt.token_scores import selected_logprob, token_score_fields
 from mlx_audio.stt.utils import SAMPLE_RATE
 
 from .config import EncoderConfig, ModelConfig
@@ -460,8 +461,12 @@ class Model(nn.Module):
         prefill_step_size: int = 2048,
         verbose: bool = False,
         stream: bool = False,
+        return_logprobs: bool = False,
         **kwargs,
     ) -> Union[STTOutput, Generator[StreamingResult, None, None]]:
+        """Generate text, optionally including selected token scores in the segment."""
+        if stream and return_logprobs:
+            raise ValueError("return_logprobs is only supported with stream=False")
         if stream:
             return self._stream_generate(
                 audio,
@@ -496,9 +501,10 @@ class Model(nn.Module):
 
         eos_token_id = self._processor.tokenizer.eos_token_id
         tokens = []
+        scores = [] if return_logprobs else None
 
         gen_start = time.time()
-        for token, _logprobs in generate_step(
+        for token, logprobs in generate_step(
             prompt=prompt_ids,
             input_embeddings=inputs_embeds.squeeze(0),
             model=self,
@@ -510,6 +516,8 @@ class Model(nn.Module):
             if token == eos_token_id:
                 break
             tokens.append(token)
+            if scores is not None:
+                scores.append((token, selected_logprob(logprobs, token)))
 
         text = self._processor.tokenizer.decode(tokens, skip_special_tokens=True)
         elapsed = time.time() - start_time
@@ -517,6 +525,8 @@ class Model(nn.Module):
         gen_tokens = len(tokens)
 
         segments = [{"start": 0.0, "end": duration, "text": text}]
+        if scores is not None:
+            segments[0].update(token_score_fields(scores))
 
         return STTOutput(
             text=text,

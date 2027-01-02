@@ -14,6 +14,7 @@ from tqdm import tqdm
 
 from mlx_audio.lm.models.base import create_attention_mask, scaled_dot_product_attention
 from mlx_audio.stt.models.base import STTOutput
+from mlx_audio.stt.token_scores import selected_logprob, token_score_fields
 
 from .config import AudioEncoderConfig, ModelConfig, TextConfig
 
@@ -111,16 +112,6 @@ def normalize_language(
 
 def _is_latin_letter(char: str) -> bool:
     return char.isalpha() and "LATIN" in unicodedata.name(char, "")
-
-
-def _token_scores(pairs: list[tuple[int, float]]) -> dict:
-    logprobs = [score for _, score in pairs]
-    return {
-        "token_ids": [token for token, _ in pairs],
-        "token_logprobs": logprobs,
-        "avg_logprob": sum(logprobs) / len(logprobs) if logprobs else None,
-        "min_logprob": min(logprobs, default=None),
-    }
 
 
 def _join_chunk_texts(texts: List[str], languages: List[Optional[str]]) -> str:
@@ -1220,17 +1211,7 @@ class Qwen3ASRModel(nn.Module):
             token = int(token)
             generated_tokens.append(token)
             if token_scores is not None:
-                # generate_step may subtract a rounded half-precision normalizer.
-                # Correct only the reported score, leaving the sampled IDs intact.
-                if logprobs.dtype in (mx.float16, mx.bfloat16):
-                    # On CPU a float32 reduction can lose the combined mass of
-                    # many unlikely tokens. Metal supports up to float32.
-                    dtype = mx.float64 if mx.default_device() == mx.cpu else mx.float32
-                    scores = logprobs.astype(dtype)
-                    selected = scores[token] - mx.logsumexp(scores)
-                else:
-                    selected = logprobs[token]
-                token_scores.append((token, selected.item()))
+                token_scores.append((token, selected_logprob(logprobs, token)))
 
         text = self._tokenizer.decode(generated_tokens, skip_special_tokens=True)
         return text, prompt_tokens, len(generated_tokens)
@@ -1629,7 +1610,7 @@ class Qwen3ASRModel(nn.Module):
                     }
                 )
                 if batch_scores is not None:
-                    segments[-1].update(_token_scores(batch_scores[i]))
+                    segments[-1].update(token_score_fields(batch_scores[i]))
             chunks = []  # skip the sequential loop below
 
         chunk_iter = tqdm(
@@ -1674,7 +1655,7 @@ class Qwen3ASRModel(nn.Module):
             )
 
             if scores is not None:
-                segments[-1].update(_token_scores(scores))
+                segments[-1].update(token_score_fields(scores))
 
             # Clear cache between chunks
             mx.clear_cache()

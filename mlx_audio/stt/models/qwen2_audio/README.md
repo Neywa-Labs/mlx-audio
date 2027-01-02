@@ -22,6 +22,23 @@ result = model.generate("audio.wav", prompt="Translate the speech to French.")
 print(result.text)
 ```
 
+## Token scores
+
+Pass `return_logprobs=True` to inspect the score of each generated token.
+
+```python
+result = model.generate("audio.wav", prompt="Transcribe the audio.", return_logprobs=True)
+segment = result.segments[0]
+for token_id, score in zip(segment["token_ids"], segment["token_logprobs"]):
+    print(token_id, score)
+print(segment["avg_logprob"], segment["min_logprob"])
+```
+
+Scores are natural log probabilities for generated tokens, excluding the prompt
+and end-of-sequence token. If generation stops immediately, both lists are empty
+and both summaries are `None`. These fields are omitted by default. The option
+requires `stream=False`.
+
 ## CLI
 
 ```bash
