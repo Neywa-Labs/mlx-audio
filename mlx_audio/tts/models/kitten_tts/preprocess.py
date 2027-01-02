@@ -228,8 +228,11 @@ _RE_NUMBER = re.compile(rf"(?<![a-zA-Z])(?<!\d\.)-?{_NUM}")
 # Ordinals: 1st, 2nd, 3rd, 4th … 21st, 101st …
 _RE_ORDINAL = re.compile(rf"\b({_INT})(st|nd|rd|th)\b", re.IGNORECASE)
 
-# Percentages: 50%, 3.5%
-_RE_PERCENT = re.compile(rf"(-?{_NUM})\s*%")
+# Percentages: 50%, 3.5%, -2%, and ranges: 10-20%, 10%-20%
+# A hyphen after a word, a number or a percent sign is not a minus sign.
+_RE_PERCENT = re.compile(
+    rf"(?:(?<![\w.-])({_NUM})(\s*%)?-)?((?:(?<![\w.%])-)?{_NUM})\s*%"
+)
 
 # Currency: $100, €1,200.50, £50, $85K, $2.5bn, $1.5 million (optional scale)
 _RE_CURRENCY = re.compile(
@@ -339,13 +342,19 @@ def expand_percentages(text: str) -> str:
         "50% off"    → "fifty percent off"
         "3.5% rate"  → "three point five percent rate"
         "-2% change" → "negative two percent change"
+        "10-20% off" → "ten to twenty percent off"
     """
 
+    def _words(raw: str) -> str:
+        raw = raw.replace(",", "")
+        return float_to_words(float(raw)) if "." in raw else number_to_words(int(raw))
+
     def _replace(m: re.Match) -> str:
-        raw = m.group(1).replace(",", "")
-        if "." in raw:
-            return float_to_words(float(raw)) + " percent"
-        return number_to_words(int(raw)) + " percent"
+        low, low_percent, high = m.groups()
+        words = f"{_words(high)} percent"
+        if low is None:
+            return words
+        return f"{_words(low)}{' percent' if low_percent else ''} to {words}"
 
     return _RE_PERCENT.sub(_replace, text)
 

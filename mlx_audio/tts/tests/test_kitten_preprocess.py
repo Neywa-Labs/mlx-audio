@@ -4,6 +4,7 @@ from mlx_audio.tts.models.kitten_tts.preprocess import (
     TextPreprocessor,
     expand_fractions,
     expand_ordinals,
+    expand_percentages,
     expand_time,
     expand_units,
 )
@@ -137,6 +138,30 @@ def test_expand_units_reads_a_leading_minus_sign(input_text, expected):
 def test_negative_temperature_keeps_its_sign_in_pipeline():
     assert TextPreprocessor()("It is -5°C outside.") == (
         "it is negative five degrees celsius outside"
+    )
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
+        ("10-20% off", "ten to twenty percent off"),
+        ("5.5-6.5%", "five point five to six point five percent"),
+        ("5%-10%", "five percent to ten percent"),
+        ("1,000-2,000%", "one thousand to two thousand percent"),
+        # A hyphen after a word is a compound, not a sign.
+        ("sub-5%", "sub-five percent"),
+        ("-2% change", "negative two percent change"),
+        ("between -5% and 5%", "between negative five percent and five percent"),
+        ("50%", "fifty percent"),
+    ],
+)
+def test_expand_percentages_reads_ranges(input_text, expected):
+    assert expand_percentages(input_text) == expected
+
+
+def test_percent_range_in_pipeline():
+    assert TextPreprocessor()("Sales grew 10-20% this year.") == (
+        "sales grew ten to twenty percent this year"
     )
 
 
