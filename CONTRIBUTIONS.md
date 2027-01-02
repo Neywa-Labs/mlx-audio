@@ -29,6 +29,14 @@ This file acknowledges the original authors and contributors of models ported to
 - **License**: [MiniMax-Music3 Community License](https://huggingface.co/MiniMaxAI/MiniMax-Music3/blob/main/LICENSE)
 - **MLX Port**: Adapted from [mikolaj92/minimax-music3-mlx](https://github.com/mikolaj92/minimax-music3-mlx) (Apache-2.0)
 
+## GroovaMusic (Song Generation)
+
+- **Original**: [inclusionAI/GroovaMusic](https://github.com/inclusionAI/GroovaMusic) ([weights](https://huggingface.co/inclusionAI/GroovaMusic))
+- **Copyright**: 2026 Ant Group
+- **License**: [GroovaMusic Academic Research License](https://huggingface.co/inclusionAI/GroovaMusic/blob/main/LICENSE.txt) (non-commercial academic research only; commercial use and production deployment prohibited)
+- **Third-Party Components**: BigVGAN and HiFi-GAN (MIT), Snake (MIT), alias-free-torch (Apache-2.0), julius (MIT), VoxCPM (Apache-2.0), Qwen2 and Transformers (Apache-2.0)
+- **MLX Port**: [@vanch007](https://github.com/vanch007)
+
 ## MossFormer2 SE (Speech Enhancement)
 
 - **Original**: [ClearerVoice-Studio](https://github.com/modelscope/ClearerVoice-Studio)

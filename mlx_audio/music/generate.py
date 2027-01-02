@@ -3,12 +3,14 @@
 from __future__ import annotations
 
 import argparse
+import inspect
 import json
 from pathlib import Path
 from typing import Any, Optional, Union
 
 import mlx.core as mx
 import mlx.nn as nn
+import numpy as np
 
 from mlx_audio.audio_io import write as audio_write
 
@@ -28,15 +30,18 @@ def generate_music(
 ) -> Path:
     """Generate a song and write it to ``output_path``."""
     metadata_output = kwargs.pop("metadata_output", None)
+    streaming = bool(kwargs.pop("streaming", False))
     load_options = {}
-    for key in ("weight_bits", "loop_depth"):
+    for key in ("weight_bits", "loop_depth", "dtype"):
         value = kwargs.pop(key, None)
         if value is not None:
             load_options[key] = value
     if isinstance(model, (str, Path)):
         model = load_model(model, **load_options)
     elif load_options:
-        raise ValueError("Set weight_bits and loop_depth when loading the model")
+        raise ValueError(
+            "Set weight_bits, loop_depth, and dtype when loading the model"
+        )
 
     generate_kwargs = {"text": caption, "seed": seed, **kwargs}
     if lyrics is not None:
@@ -45,7 +50,16 @@ def generate_music(
         generate_kwargs["steps"] = steps
     if duration is not None:
         generate_kwargs["duration"] = duration
+    if streaming:
+        params = inspect.signature(model.generate).parameters
+        if "streaming" in params or any(
+            p.kind == inspect.Parameter.VAR_KEYWORD for p in params.values()
+        ):
+            generate_kwargs["streaming"] = True
 
+    destination = Path(output_path).expanduser()
+    destination.parent.mkdir(parents=True, exist_ok=True)
+    result = None
     chunks = []
     sample_rate = None
     for result in model.generate(**generate_kwargs):
@@ -54,13 +68,14 @@ def generate_music(
         elif result.sample_rate != sample_rate:
             raise ValueError("Music generation returned inconsistent sample rates")
         chunks.append(result.audio)
+        if streaming and verbose:
+            dur = int(result.audio.shape[0]) / sample_rate
+            print(f"Decoded chunk {result.segment_idx + 1} ({dur:.2f} s)", flush=True)
 
     if not chunks or sample_rate is None:
         raise RuntimeError("Music generation produced no audio")
 
     audio = chunks[0] if len(chunks) == 1 else mx.concatenate(chunks, axis=0)
-    destination = Path(output_path).expanduser()
-    destination.parent.mkdir(parents=True, exist_ok=True)
     audio_write(destination, audio, sample_rate)
     if metadata_output is not None:
         metadata_path = Path(metadata_output).expanduser()
@@ -160,6 +175,11 @@ def configure_parser() -> argparse.ArgumentParser:
     parser.add_argument(
         "--metadata-output", type=Path, help="Save generation metadata as JSON"
     )
+    parser.add_argument(
+        "--streaming",
+        action="store_true",
+        help="Decode and append audio chunks as they are generated",
+    )
     return parser
 
 
@@ -179,6 +199,8 @@ def main() -> None:
         options["generate_score"] = True
     if args.score_file is not None:
         options["score"] = args.score_file.read_text(encoding="utf-8")
+    if args.streaming:
+        options["streaming"] = True
     generate_music(
         caption=args.caption,
         lyrics=lyrics,
