@@ -470,7 +470,18 @@ def _default_stt_max_tokens(signature: inspect.Signature) -> int:
     return _STT_MIN_DEFAULT_MAX_TOKENS
 
 
+def _stt_chunk_batch_size() -> int | None:
+    """Chunks of one long file to decode together, or None for the model default."""
+    try:
+        return max(1, int(os.environ["MLX_AUDIO_STT_CHUNK_BATCH_SIZE"]))
+    except (KeyError, ValueError):
+        return None
+
+
 class STTExecutionAdapter(BaseModelExecutionAdapter):
+    def __init__(self):
+        self.chunk_batch_size = _stt_chunk_batch_size()
+
     def run_serial(self, request: InferenceRequest) -> None:
         payload: TranscriptionTaskPayload = request.payload
         tmp_path = f"/tmp/{time.time()}_{request.request_id}.wav"
@@ -502,6 +513,11 @@ class STTExecutionAdapter(BaseModelExecutionAdapter):
             }
             if "max_tokens" in signature.parameters and "max_tokens" not in gen_kwargs:
                 gen_kwargs["max_tokens"] = _default_stt_max_tokens(signature)
+            if (
+                self.chunk_batch_size is not None
+                and "batch_size" in signature.parameters
+            ):
+                gen_kwargs["batch_size"] = self.chunk_batch_size
             if seed is not None:
                 gen_kwargs.update(_model_seed_kwargs(signature, seed))
 
@@ -2549,6 +2565,17 @@ def main():
         ),
     )
     parser.add_argument(
+        "--stt-chunk-batch-size",
+        type=int,
+        default=None,
+        help=(
+            "Chunks of one long audio file to transcribe together, for STT models "
+            "that accept a batch_size. Faster, but uses more memory and can "
+            "slightly change the text. When unset, each model uses its own "
+            "default. Overrides $MLX_AUDIO_STT_CHUNK_BATCH_SIZE."
+        ),
+    )
+    parser.add_argument(
         "--max-loaded-models",
         type=int,
         default=None,
@@ -2569,6 +2596,8 @@ def main():
         os.environ["MLX_AUDIO_VAD_MODEL"] = args.vad_model
     if args.tts_max_batch_size is not None:
         os.environ["MLX_AUDIO_TTS_MAX_BATCH_SIZE"] = str(args.tts_max_batch_size)
+    if args.stt_chunk_batch_size is not None:
+        os.environ["MLX_AUDIO_STT_CHUNK_BATCH_SIZE"] = str(args.stt_chunk_batch_size)
     if args.max_loaded_models is not None:
         os.environ["MLX_AUDIO_MAX_LOADED_MODELS"] = str(args.max_loaded_models)
 

@@ -209,6 +209,7 @@ class Model(ParakeetTDT):
         overlap_duration: float | None = None,
         chunk_callback: Callable | None = None,
         stream: bool = False,
+        batch_size: int | None = None,
         **kwargs,
     ):
         """Transcribe with timestamps and optional removal of fillers/repetitions.
@@ -232,6 +233,7 @@ class Model(ParakeetTDT):
             chunk_duration=chunk_duration,
             overlap_duration=overlap_duration,
             chunk_callback=chunk_callback,
+            batch_size=batch_size,
             **kwargs,
         )
 

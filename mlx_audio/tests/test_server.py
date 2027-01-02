@@ -1,5 +1,6 @@
 import asyncio
 import functools
+import importlib
 import inspect
 import io
 import json
@@ -2131,6 +2132,67 @@ def test_stt_max_tokens_not_passed_when_generate_lacks_it(client, mock_model_pro
         client, mock_model_provider, _generate_without_max_tokens, {}
     )
     assert "max_tokens" not in captured_kwargs
+
+
+def _generate_with_batch_size(audio, *, batch_size=None, **kwargs): ...
+
+
+@pytest.mark.parametrize(
+    "raw, generate, expected",
+    [
+        ("8", _generate_with_batch_size, {"batch_size": 8}),
+        ("0", _generate_with_batch_size, {"batch_size": 1}),
+        # Unset or invalid: the model keeps its own default.
+        (None, _generate_with_batch_size, {}),
+        ("many", _generate_with_batch_size, {}),
+        # Models that do not name batch_size never receive it.
+        ("8", _generate_without_max_tokens, {}),
+    ],
+    ids=["set", "clamped", "unset", "invalid", "unsupported-model"],
+)
+def test_stt_chunk_batch_size_reaches_generate(
+    client, mock_model_provider, monkeypatch, raw, generate, expected
+):
+    if raw is None:
+        monkeypatch.delenv("MLX_AUDIO_STT_CHUNK_BATCH_SIZE", raising=False)
+    else:
+        monkeypatch.setenv("MLX_AUDIO_STT_CHUNK_BATCH_SIZE", raw)
+    monkeypatch.setattr(server, "INFERENCE_BROKER", None)
+    captured_kwargs = _post_transcription_capturing_kwargs(
+        client, mock_model_provider, generate, {}
+    )
+    assert {k: v for k, v in captured_kwargs.items() if k == "batch_size"} == expected
+
+
+def test_stt_chunk_batch_size_cli(monkeypatch, tmp_path):
+    monkeypatch.setenv("MLX_AUDIO_STT_CHUNK_BATCH_SIZE", "4")
+    monkeypatch.setattr(
+        sys,
+        "argv",
+        ["mlx_audio.server", "--log-dir", str(tmp_path), "--stt-chunk-batch-size", "8"],
+    )
+    monkeypatch.setattr(server, "setup_cors", MagicMock())
+    monkeypatch.setattr(server.uvicorn, "run", MagicMock())
+
+    server.main()
+
+    assert server.STTExecutionAdapter().chunk_batch_size == 8
+
+
+@pytest.mark.parametrize(
+    "module, name",
+    [
+        ("parakeet.parakeet", "ParakeetTDT"),
+        ("fluid_speech.fluid_speech", "Model"),
+        ("phonon2.phonon2", "Model"),
+        ("qwen3_asr.qwen3_asr", "Qwen3ASRModel"),
+        ("cohere_asr.cohere_asr", "Model"),
+    ],
+)
+def test_stt_models_name_batch_size_for_the_server(module, name):
+    """The server only forwards options that generate() declares by name."""
+    model = getattr(importlib.import_module(f"mlx_audio.stt.models.{module}"), name)
+    assert "batch_size" in inspect.signature(model.generate).parameters
 
 
 def test_stt_prompt_passed_to_generate(client, mock_model_provider):
