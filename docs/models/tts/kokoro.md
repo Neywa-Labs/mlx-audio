@@ -10,15 +10,21 @@ Kokoro is a fast, lightweight (82M parameter) multilingual TTS model with 54 bui
 
 ## Installation
 
-Kokoro requires `misaki` for text processing in all languages:
+Kokoro requires `misaki` and a few more packages for text processing. Install the
+ones for your language:
 
 ```bash
-# Base dependency
-pip install misaki
+# English
+pip install misaki num2words spacy phonemizer-fork espeakng-loader
 
-# Optional language support
-pip install misaki[ja]
-pip install misaki[zh]
+# Spanish, French and Brazilian Portuguese
+pip install misaki phonemizer-fork espeakng-loader
+
+# Japanese
+pip install "misaki[ja]"
+
+# Mandarin Chinese
+pip install "misaki[zh]"
 ```
 
 ## Usage
@@ -83,12 +89,12 @@ pip install misaki[zh]
 
 | Code | Language | Extra Dependency |
 |------|----------|-----------------|
-| `a` | American English | `pip install misaki` |
-| `b` | British English | `pip install misaki` |
-| `j` | Japanese | `pip install misaki[ja]` |
-| `z` | Mandarin Chinese | `pip install misaki[zh]` |
-| `e` | Spanish | `pip install misaki` |
-| `f` | French | `pip install misaki` |
+| `a` | American English | `pip install misaki num2words spacy phonemizer-fork espeakng-loader` |
+| `b` | British English | `pip install misaki num2words spacy phonemizer-fork espeakng-loader` |
+| `j` | Japanese | `pip install "misaki[ja]"` |
+| `z` | Mandarin Chinese | `pip install "misaki[zh]"` |
+| `e` | Spanish | `pip install misaki phonemizer-fork espeakng-loader` |
+| `f` | French | `pip install misaki phonemizer-fork espeakng-loader` |
 | `p` or `pt-br` | Brazilian Portuguese | `pip install misaki phonemizer-fork espeakng-loader` |
 
 ## Available Voices

@@ -352,17 +352,17 @@ for result in model.generate(
 - Japanese: `jf_alpha`, `jm_kumo`, etc.
 - Chinese: `zf_xiaobei`, `zm_yunxi`, etc.
 
-Kokoro requires `pip install misaki` for text processing. Japanese and Mandarin may additionally require `pip install misaki[ja]` or `pip install misaki[zh]`.
+Kokoro requires `misaki` and a few more packages for text processing. Install the ones for your language:
 
 **Language Codes:**
 | Code | Language | Note |
 |------|----------|------|
-| `a` | American English | Default; requires `pip install misaki` |
-| `b` | British English | Requires `pip install misaki` |
-| `j` | Japanese | Requires `pip install misaki[ja]` |
-| `z` | Mandarin Chinese | Requires `pip install misaki[zh]` |
-| `e` | Spanish | Requires `pip install misaki` |
-| `f` | French | Requires `pip install misaki` |
+| `a` | American English | Default; requires `pip install misaki num2words spacy phonemizer-fork espeakng-loader` |
+| `b` | British English | Requires `pip install misaki num2words spacy phonemizer-fork espeakng-loader` |
+| `j` | Japanese | Requires `pip install "misaki[ja]"` |
+| `z` | Mandarin Chinese | Requires `pip install "misaki[zh]"` |
+| `e` | Spanish | Requires `pip install misaki phonemizer-fork espeakng-loader` |
+| `f` | French | Requires `pip install misaki phonemizer-fork espeakng-loader` |
 
 ### CSM (Voice Cloning)
 

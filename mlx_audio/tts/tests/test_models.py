@@ -305,6 +305,32 @@ class TestKokoroPipeline(unittest.TestCase):
             with self.assertRaisesRegex(ImportError, "pip install misaki"):
                 KokoroPipeline(lang_code="a", model=False, repo_id="mock")
 
+    def test_install_hint_lists_language_dependencies(self):
+        """The install hint covers the packages misaki imports for each language."""
+        from mlx_audio.tts.models.kokoro.pipeline import KokoroPipeline
+
+        english = "misaki num2words spacy phonemizer-fork espeakng-loader"
+        espeak = "misaki phonemizer-fork espeakng-loader"
+        for lang_code, packages in (
+            ("a", english),
+            ("b", english),
+            ("e", espeak),
+            ("j", '"misaki[ja]"'),
+            ("z", '"misaki[zh]"'),
+        ):
+            with self.subTest(lang_code=lang_code):
+                # misaki itself is installed, but one of its dependencies isn't.
+                with patch(
+                    "mlx_audio.tts.models.kokoro.pipeline.importlib.import_module",
+                    side_effect=ModuleNotFoundError("No module named 'num2words'"),
+                ):
+                    with self.assertRaises(ImportError) as caught:
+                        KokoroPipeline(lang_code=lang_code, model=False, repo_id="mock")
+                self.assertTrue(
+                    str(caught.exception).endswith(f"pip install {packages}"),
+                    str(caught.exception),
+                )
+
     def test_load_voice(self):
         """Test load_voice method."""
         # Import inside the test method
