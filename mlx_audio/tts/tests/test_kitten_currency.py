@@ -39,6 +39,22 @@ def test_currency_singular_through_pipeline():
 @pytest.mark.parametrize(
     ("input_text", "expected"),
     [
+        (
+            "The fee is $0.002 per token.",
+            "the fee is zero point zero zero two dollars per token",
+        ),
+        ("$1.001", "one point zero zero one dollars"),
+        ("$0.0102", "zero point zero one zero two dollars"),
+        ("$1.500", "one dollar and fifty cents"),
+    ],
+)
+def test_currency_precision_through_pipeline(input_text, expected):
+    assert TextPreprocessor()(input_text) == expected
+
+
+@pytest.mark.parametrize(
+    ("input_text", "expected"),
+    [
         ("$1.5 million was raised", "one point five million dollars was raised"),
         ("$2 billion", "two billion dollars"),
         ("$1.05 trillion", "one point zero five trillion dollars"),
